@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Stealth search / crawl **CLI** running on [CloakBrowser](https://github.com/CloakHQ/cloakbrowser) — a Chromium patched **at the C++ source level** for bot detection. The code covers 18+ search engines (currently ~6 reliably usable — see [field-tested availability matrix](#field-tested-availability-matrix-important)); a search simply opens the engine's SERP and prints it as **clean pure HTML**. There is no JSON schema, no per-engine extraction selectors and no deep-crawl mode anymore (2026-12-09 redesign, see [Output Contract](#output-contract)). Any URL can also be extracted as HTML or **Markdown**. **This repo is CLI-only — no platform integrations (Claude Code skill / MCP / IDE) ship here.** Integration is left to the user.
+Stealth search / crawl **CLI** running on [CloakBrowser](https://github.com/CloakHQ/cloakbrowser) — a Chromium patched **at the C++ source level** for bot detection. The code covers 18+ search engines (currently ~6 reliably usable — see [field-tested availability matrix](#field-tested-availability-matrix-important)); a search simply opens the engine's SERP and prints it as **clean pure HTML**. There is no JSON schema, no per-engine extraction selectors and no deep-crawl mode anymore (2026-12-09 redesign, see [Output Contract](#output-contract)). Any URL can also be extracted as HTML or **Markdown**. CLI messages are bilingual (English / 简体中文), auto-detected from the system locale or forced via `SERPKIT_LANG`. **This repo is CLI-only — no platform integrations (Claude Code skill / MCP / IDE) ship here.** Integration is left to the user.
 
 ---
 

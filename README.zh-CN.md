@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-基于 [CloakBrowser](https://github.com/CloakHQ/cloakbrowser)（**C++ 源码层打补丁**的隐身 Chromium）的搜索 / 抓取 **CLI**。代码覆盖 18+ 个搜索引擎（当前稳定可用约 6 个，见[实测可用性矩阵](#实测可用性矩阵重要)）；一次搜索就是打开引擎结果页，输出**清洗后的纯 HTML**。自 2026-12-09 改版起**不再有 JSON schema、引擎提取选择器和深度搜索**（见[输出契约](#输出契约)），任意 URL 还可直接抽取为 HTML 或 **Markdown**。**本仓库只做 CLI，不做任何平台（Claude Code skill / MCP / IDE）的集成**——集成方式由使用者自定。
+基于 [CloakBrowser](https://github.com/CloakHQ/cloakbrowser)（**C++ 源码层打补丁**的隐身 Chromium）的搜索 / 抓取 **CLI**。代码覆盖 18+ 个搜索引擎（当前稳定可用约 6 个，见[实测可用性矩阵](#实测可用性矩阵重要)）；一次搜索就是打开引擎结果页，输出**清洗后的纯 HTML**。自 2026-12-09 改版起**不再有 JSON schema、引擎提取选择器和深度搜索**（见[输出契约](#输出契约)），任意 URL 还可直接抽取为 HTML 或 **Markdown**。CLI 文案双语（English / 简体中文），自动跟随系统语言，可用 `SERPKIT_LANG` 强制指定。**本仓库只做 CLI，不做任何平台（Claude Code skill / MCP / IDE）的集成**——集成方式由使用者自定。
 
 ---
 
