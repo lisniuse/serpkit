@@ -27,6 +27,11 @@ pytestmark = pytest.mark.live
 PROXY = os.environ.get("PROXY") or None
 CN = {"baidu", "sogou", "360", "shenma"}          # direct from CN network
 MIN_CONTENT = int(os.environ.get("LIVE_MIN_CONTENT", "200"))
+# CRITICAL for the free license (1 session seat): ALL engines must use the SAME
+# launch params, or the persistent server gets kill+respawned per switch — a
+# killed seat takes up to 4 min to free and every later launch then fails with
+# "session limit reached". So: one proxy value for the whole run.
+RUN_PROXY = PROXY
 
 QUERIES = {
     "google": "openai news", "bing": "python tutorial", "brave": "typescript release",
@@ -47,6 +52,20 @@ def _engines():
     return sorted(real.values())
 
 
+@pytest.fixture(autouse=True)
+def _direct_launch(isolate):
+    """Force SERPKIT_SERVER=off semantics: each engine = direct launch + graceful
+    close. A clean close frees the license seat immediately; the persistent-server
+    respawn dance under a fast sequential suite risks seat races (observed on the
+    free plan's single seat) and is already covered by the mock server tests.
+
+    MUST be function-scoped and depend on `isolate`: conftest's autouse isolate
+    fixture resets SERVER_MODE to "auto" per test, which a module-scoped fixture
+    cannot win against."""
+    search.SERVER_MODE = "off"
+    yield
+
+
 @pytest.fixture(scope="module")
 def _pace():
     """Gentle pacing between engines to stay under rate limits."""
@@ -55,10 +74,13 @@ def _pace():
 
 
 @pytest.mark.parametrize("engine", _engines())
+# Budget: goto 30s + settle ~10s + up to 2× seat-retry sleeps of 20s (only if a
+# previous session's seat lingers) → worst case ≈ 100s.
+@pytest.mark.timeout(int(os.environ.get("LIVE_ENGINE_TIMEOUT", "150")))
 def test_engine_live_search(engine, _pace):
-    proxy = None if engine in CN else PROXY
     if engine not in CN and not PROXY:
         pytest.skip("set PROXY=http://host:port to live-test international engines")
+    proxy = RUN_PROXY   # uniform for every engine → the server is never respawned
     try:
         doc = search.do_search(QUERIES[engine], engine_key=engine, proxy_url=proxy)
     except SystemExit as e:

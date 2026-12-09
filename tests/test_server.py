@@ -45,40 +45,80 @@ def test_connect_reuse_when_params_match(monkeypatch):
     assert search._read_server_state()["last_seen"] >= time.time() - 1
 
 
-def test_headless_mismatch_triggers_respawn(monkeypatch):
+def test_headless_mismatch_graceful_takeover(monkeypatch):
     search._write_server_state({**_params(headless=False), "cdp": "http://127.0.0.1:9", "pid": 1})
-    killed, spawned = [], []
-    monkeypatch.setattr(search, "_kill_server", lambda pid: killed.append(pid))
+    spawned = []
+    monkeypatch.setattr(search, "_kill_server", lambda pid: None)      # fallback path unused
+    monkeypatch.setattr(search, "_pid_alive", lambda pid: False)        # old server already gone
     def fake_spawn(params):
-        spawned.append(params)
+        spawned.append(dict(params))
         search._write_server_state({**params, "cdp": "http://127.0.0.1:99",
                                     "pid": 7, "started": time.time(), "last_seen": time.time()})
     monkeypatch.setattr(search, "_spawn_server", fake_spawn)
     cdp = FakeCDP()
     got = search._server_browser(FakePW(cdp), True, None)   # want headless True
-    assert killed == [1] and spawned and spawned[0]["headless"] is True
+    assert spawned and spawned[0]["headless"] is True
     assert got is cdp.browser
 
 
+def test_mismatch_waits_for_graceful_exit_then_hardkills(monkeypatch):
+    search._write_server_state({**_params(headless=False), "cdp": "http://127.0.0.1:9", "pid": 123})
+    killed = []
+    monkeypatch.setattr(search, "_pid_alive", lambda pid: True)         # never exits on its own
+    monkeypatch.setattr(search, "_kill_server", lambda pid: killed.append(pid))
+    monkeypatch.setattr(search, "_spawn_server",
+                        lambda params: search._write_server_state(
+                            {**params, "cdp": "http://127.0.0.1:10", "pid": 8,
+                             "started": time.time(), "last_seen": time.time()}))
+    ticks = {"n": 0}
+    def fast_sleep(s):
+        ticks["n"] += 1
+    monkeypatch.setattr(search.time, "sleep", fast_sleep)
+    got = search._server_browser(FakePW(FakeCDP()), True, None)
+    assert killed == [123] and ticks["n"] == 30                          # 30×0.5s patience, then kill
+    assert got is not None
+
+
+def test_flaky_connect_retries_without_takeover(monkeypatch):
+    # ONE hiccup must not kill a healthy server (seat-storm regression guard)
+    search._write_server_state({**_params(), "cdp": "http://127.0.0.1:9", "pid": 5,
+                                "started": time.time()})
+    killed, spawned = [], []
+    monkeypatch.setattr(search, "_kill_server", lambda pid: killed.append(pid))
+    monkeypatch.setattr(search, "_spawn_server", lambda params: spawned.append(params))
+    cdp = FakeCDP()
+    calls = {"n": 0}
+    def flaky(url, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient hiccup")
+        return cdp.browser
+    cdp.connect_over_cdp = flaky
+    monkeypatch.setattr(search.time, "sleep", lambda s: None)
+    got = search._server_browser(FakePW(cdp), True, None)
+    assert got is cdp.browser and calls["n"] == 2
+    assert killed == [] and spawned == []          # no takeover, no respawn
+
+
 def test_dead_connect_respawns(monkeypatch):
+    # ALL connects fail → server really is gone → graceful takeover + respawn
     search._write_server_state({**_params(), "cdp": "http://127.0.0.1:9", "pid": 5})
-    monkeypatch.setattr(search, "_kill_server", lambda pid: None)
+    killed = []
+    monkeypatch.setattr(search, "_kill_server", lambda pid: killed.append(pid))
+    monkeypatch.setattr(search, "_pid_alive", lambda pid: False)
     monkeypatch.setattr(search, "_spawn_server",
                         lambda params: search._write_server_state(
                             {**params, "cdp": "http://127.0.0.1:10", "pid": 6,
                              "started": time.time(), "last_seen": time.time()}))
+    monkeypatch.setattr(search.time, "sleep", lambda s: None)
     cdp = FakeCDP()
-    # first connect raises, second succeeds
-    cdp.connect_exc = RuntimeError("refused")
     calls = {"n": 0}
-    orig = cdp.connect_over_cdp
-    def flaky(url, **kw):
+    def dead_then_ok(url, **kw):
         calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("refused")
-        cdp.connect_exc = None
-        return cdp.browser
-    cdp.connect_over_cdp = flaky
+        if calls["n"] <= 3:            # old endpoint: all retry attempts fail
+            raise RuntimeError("connection refused")
+        return cdp.browser             # respawned server's endpoint: connects
+    cdp.connect_over_cdp = dead_then_ok
     got = search._server_browser(FakePW(cdp), True, None)
     assert got is cdp.browser
 
