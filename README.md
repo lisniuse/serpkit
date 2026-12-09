@@ -2,465 +2,267 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Stealth browser search / crawl **CLI** (Python + Playwright). The code covers 18+ search engines (currently ~6 reliably usable — see [field-tested availability matrix](#field-tested-availability-matrix-important)), with anti-bot evasion, URL crawling, batch lane concurrency and plain-text output. Results go to stdout, ready for any script / agent / terminal user. **This repo is CLI-only — no platform integrations (Claude Code skill / MCP / IDE) ship here.** Integration is left to the user.
+Stealth search / crawl **CLI** running on [CloakBrowser](https://github.com/CloakHQ/cloakbrowser) — a Chromium patched **at the C++ source level** for bot detection. The code covers 18+ search engines (currently ~6 reliably usable — see [field-tested availability matrix](#field-tested-availability-matrix-important)); a search simply opens the engine's SERP and prints it as **clean pure HTML**. There is no JSON schema, no per-engine extraction selectors and no deep-crawl mode anymore (2026-12-09 redesign, see [Output Contract](#output-contract)). Any URL can also be extracted as HTML or **Markdown**. **This repo is CLI-only — no platform integrations (Claude Code skill / MCP / IDE) ship here.** Integration is left to the user.
 
 ---
 
 ## Table of Contents
 
-- [Features](#features)
 - [Installation](#installation)
+- [Browser Keep-Alive](#browser-keep-alive-persistent-server)
 - [Quick Start](#quick-start)
 - [CLI Options](#cli-options)
-- [Usage Examples](#usage-examples)
+- [Output Contract](#output-contract)
+- [Markdown Rendering](#markdown-rendering-md)
+- [Batch Mode](#batch-mode---batch-file)
 - [Supported Search Engines](#supported-search-engines)
 - [URL Crawl Mode](#url-crawl-mode)
-- [Output Formats](#output-formats)
 - [Session Management](#session-management)
 - [Anti-Bot Measures](#anti-bot-measures)
 - [CAPTCHA Handling](#captcha-handling)
+- [Exit Codes](#exit-codes)
+- [Environment Variables](#environment-variables)
 - [Project Structure](#project-structure)
 - [Notes](#notes)
 
 ---
 
-## Features
-
-- **Multi-engine**: 18+ search engines including Google, Bing, Baidu, DuckDuckGo, spanning Global / China / East Asia / Privacy categories
-- **Stealth mode**: multi-layer anti-bot measures that mimic real browser behavior to bypass common bot detection
-- **CAPTCHA detection**: automatically detects Google CAPTCHA (reCAPTCHA / `/sorry/` pages), exits immediately with a hint
-- **URL crawling**: crawl any URL directly, returning a clean HTML body stripped of all CSS and scripts
-- **Session persistence**: cookies and storage saved to local `user_data/`, keeping login state across runs
-- **Flexible output**: formatted text or JSON
-- **Headless / headed**: headless by default; switch to headed to watch the actual browsing
-- **Browser keep-alive**: control whether the browser closes automatically after results are retrieved
-
----
-
 ## Installation
 
-**Requirements:** Python 3.8+
-
-### 1. Clone the project
+**Requirements:** Python 3.9+
 
 ```bash
 git clone git@github.com:lisniuse/serpkit.git
 cd serpkit
+pip install -r requirements.txt      # cloakbrowser(+playwright) bs4 lxml markdownify
+cloakbrowser login                   # free key by email (1 concurrent session)
+                                     # or https://cloakbrowser.dev/free , or set
+                                     # CLOAKBROWSER_LICENSE_KEY=cb_xxx for CI/headless
 ```
 
-### 2. Install Python dependencies
+The **first serpkit run** auto-downloads CloakBrowser's patched Chromium binary (~300 MB). If that download is slow from your network, export a proxy once:
 
 ```bash
-pip install -r requirements.txt
+HTTPS_PROXY=http://127.0.0.1:7890 cloakbrowser doctor
 ```
 
-`requirements.txt`:
-
-```
-playwright>=1.42.0
-beautifulsoup4>=4.12.0
-lxml>=5.1.0
-```
-
-### 3. Install the Playwright browser
-
-```bash
-playwright install chromium
-```
-
-> Chromium alone is enough; other browsers are not required.
+No `playwright install` is needed — CloakBrowser ships its own binary; Playwright is only the driver API underneath. If CloakBrowser is missing or its license fails, serpkit prints a step-by-step install guide and exits `1` (there is **no bundled-Chromium fallback anymore**).
 
 ---
+
+## Browser Keep-Alive (persistent server)
+
+By default (`--server auto`) the CloakBrowser process **outlives the CLI**: the
+first run spawns a detached server holding the browser open and publishes its
+CDP endpoint in `user_data/cloak_server.json`; later runs `connect_over_cdp`
+to it and only disconnect on exit — no repeated startup/license handshake.
+
+```bash
+python search.py --server status   # pid / uptime / params of the resident browser
+python search.py --server stop     # kill it (also auto-replaced when headless/proxy params change)
+python search.py --server off ...  # bypass the server, launch & close per run
+```
+
+Notes:
+
+- The server self-exits after 15 min without a client (`SERPKIT_IDLE_TTL` to change).
+- Free license = 1 session: with a server running, `--server off` launches a **second** browser that the license will deny → stop the server first.
+- The resident browser is **shared machine-wide** — cookies live in the per-run session file as usual, but don't run two server-mode CLIs against one server expecting cookie isolation (use `ASX_STATE_FILE` per process).
 
 ## Quick Start
 
 ```bash
-# Search with Google (default)
+# Search (default engine: google) — stdout is cleaned SERP HTML
 python search.py -q "Python asyncio tutorial"
 
-# Search with Baidu
+# Pick an engine
 python search.py -q "Python 异步编程" -e baidu
 
-# Crawl a page
+# Markdown instead of HTML
+python search.py -q "GTA6 移植进度" -e bing --md
+
+# Crawl any URL — HTML, plain text or Markdown
 python search.py -u https://example.com
+python search.py -u https://some.site/article --md
 ```
 
 ---
 
 ## CLI Options
 
-```
-python search.py [options]
-```
-
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
 | `--query` | `-q` | — | Search query |
 | `--engine` | `-e` | `google` | Search engine name (see list below) |
 | `--url` | `-u` | — | Crawl a specific URL, return clean HTML |
-| `--wait-for` | — | — | Wait for a CSS selector before extracting content (URL crawl) |
-| `--num-results` | `-n` | `10` | Max number of results to return |
+| `--wait-for` | — | — | Wait for a CSS selector before extracting (`-u` crawl only) |
 | `--no-headless` | — | — | Run browser in headed (visible) mode |
-| `--proxy` | — | — | Proxy URL, HTTP/SOCKS5 supported, e.g. `http://127.0.0.1:7890` or `socks5://user:pass@host:port` |
-| `--no-auto-close` | — | — | Keep browser open after results are retrieved (press Enter to close) |
-| `--json` | — | — | Output results as JSON |
-| `--deep` | — | — | Deep search: crawl each result URL and replace the snippet with full-page **plain text** (strips nav/footer/tags, LLM-friendly) |
-| `--deep-html` | — | — | With `--deep`: keep the old "cleaned compressed HTML" output instead of plain text |
-| `--deep-workers` | — | `1` | With `--deep`: crawl concurrency, bucketed into N lanes by target domain (serial + rate-limited within a lane, parallel across lanes); 3–6 recommended |
-| `--as-text` | — | — | `-u` crawl mode returns plain text; cleaned HTML by default |
-| `--list-engines` | — | — | List all supported search engines and exit |
+| `--proxy` | — | — | Proxy URL passed straight to the CloakBrowser binary, e.g. `http://127.0.0.1:7890` or `socks5://user:pass@host:port` |
+| `--md` | — | — | Render output as **Markdown** in every mode (needs `pip install markdownify`) |
+| `--as-text` | — | — | `-u` crawl returns plain text (`--md` wins if both given) |
+| `--no-auto-close` | — | — | Keep browser open after output (press Enter to close) |
+| `--list-engines` | — | — | List engines and their URL templates, then exit |
 | `--clear-session` | — | — | Delete saved browser session/cookies and exit |
-| `--batch-file` | — | — | Batch mode: run all queries from a JSON array file in one session, see below |
-| `--workers` | — | `1` | Batch mode engine-lane concurrency: one engine = one lane (serial within, parallel across), N caps lane count |
+| `--batch-file` | — | — | Batch mode, see [below](#batch-mode---batch-file) |
+| `--server` | — | `auto` | Browser keep-alive: `auto` = reuse/keep a detached CloakBrowser server across runs · `off` = per-run launch · `stop` / `status` manage it (env `SERPKIT_SERVER`) |
 
-### Batch mode `--batch-file`
+Removed by the 2026-12-09 redesign: `--json`, `--deep`, `--deep-html`, `--deep-workers`, `--workers`, `-n`, `--browser` (CloakBrowser is the only backend now).
 
-Invoking the CLI per query pays a 5–8s Chromium cold start every time. Batch mode starts **one browser**, groups queries by engine locale, reuses contexts, and a single failure never aborts the batch:
+---
+
+## Output Contract
+
+**stdout is pure HTML — there is no JSON export.** The engine config in code carries *only* each engine's name + search-URL template; all extraction selectors are gone because nothing is parsed into a schema anymore: the cleaned SERP itself is the result.
+
+**Cleaning rules** (identical for SERP pages and `-u` crawls):
+
+| Removed | Kept |
+|---------|------|
+| `<style>`, `<link>` (stylesheets), `<script>`, `<noscript>`, `<meta>`, `<template>`/`<slot>` tags **with their subtrees** | All other tags and text structure, untouched |
+| **All attributes** — `class`, `id`, `style` (inline CSS), `data-*`, event handlers, tracking attributes | **Only `<a href>`** — links survive for citation tracing |
+| HTML comments, the entire `<head>` | Only the `<body>` content; whitespace collapsed |
+
+Guarantees:
+
+- stdout carries **only** the document; every `[INFO]/[WARN]/[CAPTCHA]` line goes to stderr, so `> file.html` is always clean.
+- Batch block delimiters are `<!-- -->` comments, so any stream remains valid HTML.
+- There is no per-result structure to keep in sync when a site redesigns — page rot now only means "uglier HTML", never "broken parser".
+
+---
+
+## Markdown Rendering (`--md`)
+
+Works in **every mode**, including crawling **any arbitrary URL**:
+
+```bash
+python search.py -u https://en.wikipedia.org/wiki/GTA_VI --md > gta6.md
+python search.py -q "news" -e bing --md > serp.md
+```
+
+The cleaned HTML goes through [markdownify](https://pypi.org/project/markdownify/): real structure is mapped (`<h1-6>`→`#`, `<a href>`→`[text](url)`, `<table>`→GFM, `<ul>/<ol>`→`-`/`1.`), and everything with no Markdown counterpart (page chrome, nested `<div>/<span>` soup, form leftovers) degrades to its text content — schema-free by design. A post-pass removes the empty image/anchor shells left by attribute stripping. If `markdownify` isn't installed, serpkit warns once and falls back to plain text.
+
+---
+
+## Batch Mode (`--batch-file`)
+
+Invoking the CLI per query pays a browser cold start every time. Batch mode starts **one browser**, groups queries by engine and runs them sequentially (CloakBrowser's free license = 1 concurrent session; a single failure never aborts the batch):
 
 ```bash
 cat > queries.json <<'EOF'
 [
-  {"query": "泰国 橡胶 减产 2026", "engine": "baidu", "num_results": 8, "tag": "ru"},
-  {"query": "opec supply cut", "engine": "google", "num_results": 6, "tag": "sc"}
+  {"query": "泰国 橡胶 减产 2026", "engine": "baidu", "tag": "ru"},
+  {"query": "opec supply cut", "engine": "google", "tag": "sc"}
 ]
 EOF
-python search.py --batch-file queries.json --json
+python search.py --batch-file queries.json --proxy http://127.0.0.1:7890
 ```
 
-Output is **JSONL** (one object per line: `{index, query, engine, results, error, tag}`), easy to consume in a stream.
+Output is one HTML block per query, in input order:
 
-Add `--workers N` to enable **engine-lane concurrency**: one engine per lane (own thread + browser + session file `storage_state_<engine>.json`), **serial and rate-limited within a lane, fully parallel across lanes**, `N` capping concurrent lanes. The same engine is never concurrent (risk control is per-engine), so the best N ≈ number of distinct engines in the batch:
+```html
+<!-- [1/2] engine=baidu query=泰国 橡胶 减产 2026 tag=ru -->
+<body>…</body>
 
-```bash
-python search.py --batch-file queries.json --workers 6 --proxy http://127.0.0.1:7890
+<!-- [2/2] engine=google query=opec supply cut tag=sc -->
+<body>…</body>
 ```
 
-### Deep-search lanes `--deep-workers` (for `--deep`)
-
-By default (`--deep-workers 1`) crawling is serial, reusing the single results-page tab. With `--deep-workers N`, URLs are bucketed by **target domain** (crc32) into N lanes: same domain always lands in one lane and is crawled serially with rate limiting; different domains run in parallel. One lane = one thread + its own browser (Playwright sync API pages cannot be shared across threads — same model as batch `--workers`). Baidu/Google redirect-wrapper links (`baidu.com/link?url=`, `google.com/goto?url=`) are spread by full URL instead of wrapper domain, so everything doesn't pile into one "wrapper-domain" lane and turn into fake parallelism.
-
-```bash
-python search.py -q "最新 AI 监管 政策" -e baidu -n 10 --deep --deep-workers 5 --json
-```
-
-`--workers 1` (default) runs engines one by one — the most conservative mode.
-
-### Exit codes
-
-| Code | Meaning |
-|------|---------|
-| `0` | Success with results |
-| `1` | Argument/config error |
-| `2` | CAPTCHA encountered (Google `/sorry/`) — switch engine or use `--no-headless` to solve manually |
-| `3` | **Query succeeded with 0 results** (engine rate-limit soft-fail or genuinely empty) — multi-engine schedulers can use this to immediately fail over |
-
-### Environment variables
-
-| Variable | Purpose |
-|----------|---------|
-| `ASX_STATE_FILE` | Override the session state file path. **Concurrent/multi-process callers must give each process its own path**, otherwise they share one `storage_state.json` and cross-contaminate cookies |
-| `PW_CHROME` | Path to a system Chrome executable (uses Playwright's bundled Chromium by default) |
-
----
-
-## Usage Examples
-
-### Basic search
-
-```bash
-# Google search (headless by default)
-python search.py -q "machine learning tutorial"
-
-# Pick an engine
-python search.py -q "今日新闻" -e baidu
-python search.py -q "privacy browser" -e duckduckgo
-python search.py -q "latest news" -e bing
-
-# Short aliases
-python search.py -q "test" -e g      # google
-python search.py -q "test" -e b      # bing
-python search.py -q "test" -e ddg    # duckduckgo
-```
-
-### Browser mode control
-
-```bash
-# Headed mode (visible window, good for debugging)
-python search.py -q "test query" --no-headless
-
-# Keep the browser open after results (press Enter to close)
-python search.py -q "test query" --no-auto-close
-
-# Combine: headed + keep open
-python search.py -q "test query" --no-headless --no-auto-close
-```
-
-### Result count
-
-```bash
-# Only the top 5 results
-python search.py -q "python tutorial" -n 5
-
-# Up to 20 results
-python search.py -q "python tutorial" -n 20
-```
-
-### JSON output
-
-```bash
-# JSON output (easy to parse programmatically)
-python search.py -q "openai api" -e google --json
-
-# Save to a file
-python search.py -q "openai api" --json > results.json
-```
-
-Example JSON structure:
-
-```json
-[
-  {
-    "title": "OpenAI API Reference",
-    "url": "https://platform.openai.com/docs/api-reference",
-    "snippet": "Describes the OpenAI API endpoints, parameters, and response objects."
-  },
-  ...
-]
-```
-
-### URL crawling
-
-```bash
-# Crawl a page, return clean HTML body (CSS/JS stripped)
-python search.py -u https://example.com
-
-# Wait for a specific element before extracting (good for SPAs)
-python search.py -u https://spa-site.com --wait-for ".main-content"
-
-# Save the crawl to a file
-python search.py -u https://example.com > page.html
-
-# Watch the crawl in a headed browser
-python search.py -u https://example.com --no-headless --no-auto-close
-```
-
-### Proxy
-
-```bash
-# Search over an HTTP proxy
-python search.py -q "test" --proxy http://127.0.0.1:7890
-
-# Crawl over a SOCKS5 proxy
-python search.py -u https://example.com --proxy socks5://127.0.0.1:1080
-
-# Authenticated proxy
-python search.py -q "test" -e google --proxy socks5://user:pass@host:port
-```
-
-### Session management
-
-```bash
-# Clear saved cookies and session data
-python search.py --clear-session
-
-# List all supported search engines
-python search.py --list-engines
-```
+Failed items keep their block header with an inline `<!-- ERROR: … -->`.
 
 ---
 
 ## Supported Search Engines
 
-Run `python search.py --list-engines` for the full list.
+Run `python search.py --list-engines` for the full list with URL templates.
 
-### Global
-
-| Name | Engine | Notes |
-|------|--------|-------|
-| `google` / `g` | Google | World's largest search engine |
-| `bing` / `b` | Bing | Microsoft search |
-| `duckduckgo` / `ddg` | DuckDuckGo | Privacy search |
-| `yahoo` | Yahoo Search | |
-| `yandex` | Yandex | Russia's largest search engine |
-| `ecosia` | Ecosia | Tree-planting charity search engine |
-| `startpage` | Startpage | Google-backed private search |
-| `brave` | Brave Search | Built by the Brave browser |
-| `ask` | Ask.com | Veteran Q&A search |
-| `dogpile` | Dogpile | Metasearch |
-| `searx` | SearXNG | Open-source self-hosted metasearch |
-
-### China
-
-| Name | Engine | Notes |
-|------|--------|-------|
-| `baidu` | 百度 Baidu | China's largest engine; returns title, link, snippet |
-| `sogou` | 搜狗 Sogou | Tencent-backed; unique WeChat content coverage |
-| `360` | 360 Search (so.com) | Qihoo 360 |
-| `shenma` | 神马 Shenma | Alibaba mobile search |
-
-### East Asia
-
-| Name | Engine | Notes |
-|------|--------|-------|
-| `naver` | Naver | Korea's largest search engine |
-| `yahoo_jp` | Yahoo Japan | |
-
-### Privacy
-
-| Name | Engine | Notes |
-|------|--------|-------|
-| `metager` | MetaGer | German non-profit privacy search |
-| `swisscows` | Swisscows | Swiss privacy search, family-friendly |
-
-### Russia
-
-| Name | Engine | Notes |
-|------|--------|-------|
-| `mail` | Mail.ru Search | |
+| Group | Engines |
+|-------|---------|
+| Global | `google`/`g` · `bing`/`b` · `duckduckgo`/`ddg` · `yahoo` · `yandex` · `ecosia` · `startpage` · `brave` · `ask` · `dogpile` · `searx` |
+| China | `baidu` · `sogou` · `360` · `shenma` |
+| East Asia | `naver` · `yahoo_jp` |
+| Privacy | `metager` · `swisscows` |
+| Russia | `mail` |
 
 ### Field-tested availability matrix (important)
 
-"Supported in code" ≠ "returns results in your network environment". Anti-bot policies change constantly. The table below is a **batch field test on 2026-09-30 from mainland China with a local :7890 proxy** (same queries, `-n 6`) — treat it as a selection hint and **ping each engine yourself before relying on it**:
+"Supported in code" ≠ "returns results in your network environment". The table below is the **2026-09-30 batch field test** (mainland China, local :7890 proxy) — back then "empty" mostly meant *broken extraction selectors*, which no longer exist; with whole-page output most of those engines likely render again. **Re-ping each engine before relying on it:**
 
 | Engine | Direct (CN engines) | Via proxy (intl engines) | Notes |
 |--------|:---:|:---:|-------|
-| `baidu` | ✅ | — | 20+ back-to-back queries trigger session-wide rate limiting (empty results, soft-fail exit 3); rotate engines |
+| `baidu` | ✅ | — | 20+ back-to-back queries trigger rate limiting (near-empty page → exit 3); rotate engines |
 | `sogou` | ✅ | — | Stable in Chinese; unique WeChat content |
 | `360` | ✅ | — | Working in Chinese |
-| `shenma` | ❌ empty | — | Selectors currently broken |
-| `brave` | — | ✅ | Great for English primary sources |
-| `google` | — | ✅ | Needs proxy; new-version `goto` wrapper URL resolution fixed |
-| `bing` | — | ✅ | Working |
-| `duckduckgo` | ❌ empty | ❌ empty | Selectors rotted away; schedulers will skip it as a soft-fail |
-| `startpage` / `ecosia` | ❌ empty | ❌ empty | Currently blocked outright |
-
-> Bottom line: the advertised "18+" is **code coverage**; long-term stable availability is about **6 engines** (baidu/sogou/360 + brave/google/bing). Schedulers should parallelize across engines, serialize with rate limiting within one, and retry on exit 3 by switching engines.
+| `brave` / `google` / `bing` | — | ✅ | Working (google: watch for /sorry/, exit 2) |
+| `duckduckgo` / `shenma` / `startpage` / `ecosia` | retest | retest | Formerly blocked/rotted under the old selector regime |
 
 ---
 
 ## URL Crawl Mode
 
-`-u` / `--url` crawls any page and returns cleaned HTML.
-
-**Cleaning removes:**
-- All `<style>` tags
-- All `<link rel="stylesheet">` external stylesheet references
-- All inline `style` attributes
-- All `class` attributes
-- All `<script>` tags
-- All `<noscript>` tags
-- Returns only the `<body>` internals, dropping `<head>`
-
-**Good for:**
-- Extracting article text for AI processing
-- Collecting structure that doesn't depend on styling
-- Analyzing page DOM structure
-- Handling JS-rendered SPAs with `--wait-for`
+`-u` / `--url` crawls any page and returns cleaned HTML (`--md` for Markdown, `--as-text` for plain text). Cleaning follows the [Output Contract](#output-contract); `--wait-for` handles SPA pages:
 
 ```bash
-# Crawl and extract after the .article container loads
-python search.py -u https://news-site.com/article/123 --wait-for ".article-body"
+python search.py -u https://news-site.com/article/123 --wait-for ".article-body" --md
 ```
-
----
-
-## Output Formats
-
-### Text (default)
-
-```
-============================================================
-  Engine : Google
-  Query  : python asyncio tutorial
-  Results: 10
-============================================================
-
-[1] Python asyncio — Python 3.12 documentation
-    URL: https://docs.python.org/3/library/asyncio.html
-    asyncio is a library to write concurrent code using the async/await syntax...
-
-[2] AsyncIO in Python: A Complete Walkthrough – Real Python
-    URL: https://realpython.com/async-io-python/
-    AsyncIO is a concurrent programming design in Python...
-
-...
-```
-
-Each result shows: index, title, URL, snippet (displayed up to 200 chars, then truncated — unless `--deep`, which prints the full crawled content).
-
-### JSON (`--json`)
-
-An array of results, each with `title`, `url`, `snippet` fields for downstream processing.
 
 ---
 
 ## Session Management
 
-Browser session data (cookies, LocalStorage, SessionStorage) is saved automatically to `user_data/storage_state.json` and reloaded on the next run, mimicking continued use of the same browser — which lowers the odds of being flagged as a bot.
+Browser session data (cookies, LocalStorage, SessionStorage) is saved to `user_data/storage_state.json` and reloaded on the next run, mimicking continued use of the same browser — which lowers the odds of being flagged as a bot.
 
 - `user_data/` is gitignored and never committed
-- If behavior gets weird (empty results, odd redirects), run `--clear-session` to start fresh
+- If behavior gets weird, run `--clear-session` to start fresh
+- CloakBrowser's own fingerprint seed lives in its profile/cache — deleting the serpkit session does not rotate it
 
 ---
 
 ## Anti-Bot Measures
 
-Injected automatically on every new page:
+All fingerprinting is delegated to **CloakBrowser's source-level patches** (UA, client hints, canvas/WebGL, plugins, hardware info, GPU values… patched in the Chromium binary itself). The serpkit layer adds:
 
 | Measure | Description |
 |---------|-------------|
-| Remove `navigator.webdriver` | Forces the flag to `false`, eliminating the primary automation tell |
-| Fake browser plugins | Spoofs a realistic Chrome plugin list (PDF Plugin, Native Client, …) |
-| Language mimicry | `navigator.languages` set per engine region |
-| OS mimicry | `navigator.platform` set to `Win32` |
-| Hardware info mimicry | `hardwareConcurrency=8`, `deviceMemory=8` |
-| Chrome object injection | Simulates `window.chrome.runtime` and other Chrome-only objects |
-| Permissions API patch | Overrides `navigator.permissions.query` to avoid anomalies |
-| Canvas fingerprint noise | Tiny random pixel offsets in `toDataURL` |
-| WebGL spoofing | Overrides `UNMASKED_VENDOR_WEBGL` / `UNMASKED_RENDERER_WEBGL` |
-| Randomized User-Agent | Derived from the real Chromium version at runtime, picked across OS variants |
-| Random viewport | Chosen from common resolutions (1920×1080, 1366×768, …) |
-| Realistic headers | Full `Sec-Fetch-*` / `Sec-Ch-Ua-*` modern browser header set |
-| Human-like delays | Random 0.3–2s waits after page loads, mimicking reading and interaction pacing |
-| Session persistence | Reuses cookies and storage like a long-lived browser |
-| Automation flags disabled | Launch arg `--disable-blink-features=AutomationControlled` |
+| Region i18n | `locale` / timezone passed to the binary per engine region (`--lang`, fingerprint timezone) |
+| Session persistence | Reuses cookies/storage like a long-lived browser |
+| Human-like delays | Random 0.3–2.6s pacing after loads, plus settle-scroll on crawls |
+| Proxy passthrough | HTTP/SOCKS5 straight to the binary (incl. authenticated SOCKS5) |
+| Headless coherence | The patched binary reports consistent headless dimensions |
+
+The former runtime JS stealth (init-script injection, spoofed headers, randomized UA) was **removed** — on a source-patched browser it would contradict the binary's own fingerprint and is itself a detection tell.
 
 ---
 
 ## CAPTCHA Handling
 
-When searching Google, CAPTCHA is detected at two points:
-
-1. **After page load**: checks whether the URL redirected to `google.com/sorry/`
-2. **After waiting for results**: checks the final state after async JS redirects
-
-**Three-layer detection:**
-
-| Layer | Signals |
-|-------|---------|
-| URL | Current URL contains `google.com/sorry/` or `sorry/index` |
-| DOM | `#captcha-form`, `#recaptcha`, `div.g-recaptcha`, reCAPTCHA iframe, or a `/sorry/` form |
-| Text | Body contains "unusual traffic", "verify you're a human", etc. |
-
-**Example output when detected:**
-
-```
-[CAPTCHA] Google 检测到异常流量并要求验证码，无法继续搜索。
-[CAPTCHA] 建议：更换网络/IP，或使用 --no-headless 手动完成验证后重试。
-```
-
-Exit code is `2`, distinguishable from:
-- `0`: normal exit with results
-- `1`: argument/config error
-- `2`: CAPTCHA detected
-- `3`: query succeeded with 0 results (rate-limit soft-fail, try another engine)
-
-**What to do when hit by CAPTCHA:**
+For Google, `/sorry/` is detected after load via the final URL and page title (no DOM rule needed) → stderr hint + exit `2`. What to do:
 
 1. Change network path or IP (VPN node switch, mobile hotspot)
-2. `--no-headless --no-auto-close` to open a headed browser and solve it manually
-3. Switch engines (`bing`, `brave`, …)
-4. `--clear-session` and retry
+2. `--no-headless --no-auto-close` to solve it manually in the visible window
+3. Switch engines / pace your calls
+
+---
+
+## Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success, page carried content |
+| `1` | Argument/config error, or CloakBrowser missing/license failure (install guide printed) |
+| `2` | Google CAPTCHA (`/sorry/`) — switch engine or use `--no-headless` to solve manually |
+| `3` | Page had (near) **no visible content** (< 40 chars heuristic) — rate-limit soft-fail or genuinely empty; multi-engine schedulers can fail over |
+
+---
+
+## Environment Variables
+
+| Variable | Purpose |
+|----------|---------|
+| `ASX_STATE_FILE` | Override the session state file path. **Concurrent/multi-process callers must give each process its own path**, otherwise they share one `storage_state.json` and cross-contaminate cookies |
+| `CLOAKBROWSER_LICENSE_KEY` | CloakBrowser license key (instead of `cloakbrowser login`) |
+| `SERPKIT_LANG` | Force CLI message language: `zh` / anything-else→English. Unset → auto-detect from system locale (`LC_ALL`/`LC_MESSAGES`/`LANG`, then the OS locale). Machine surfaces (batch headers, exit codes) stay language-neutral |
+| `SERPKIT_SERVER` | Default for `--server` (`auto`/`off`) |
+| `SERPKIT_IDLE_TTL` | Persistent-server self-exit seconds (default 900) |
 
 ---
 
@@ -481,8 +283,8 @@ serpkit/
 
 ## Notes
 
-1. **Network environment**: some engines (Google, DuckDuckGo…) need a proxy from mainland China; Baidu/Sogou/360 may be limited from abroad.
-2. **Selector decay**: engines change page structure periodically — if results come back empty, the CSS selectors for that engine likely need updating.
-3. **Rate limiting**: hammering one engine can trigger throttling or CAPTCHA; pace your calls.
+1. **Network environment**: Google/Bing/Brave need a proxy from mainland China; Baidu/Sogou/360 may be limited from abroad.
+2. **Licensing**: the free CloakBrowser key allows **one concurrent session** — batch mode is sequential by design. Parallel lanes would need CloakBrowser Pro.
+3. **Rate limiting**: hammering one engine can trigger throttling or CAPTCHA; pace your calls (the tool inserts human delays automatically).
 4. **Compliance**: respect each engine's terms of service; use for legal personal study and research only.
-5. **First run**: slightly slow (Playwright init); later runs speed up thanks to session caching.
+5. **First run**: slower (CloakBrowser binary download + Playwright init); later runs reuse the binary and session.
