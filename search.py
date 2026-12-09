@@ -1,29 +1,222 @@
 #!/usr/bin/env python3
 """
-serpkit - stealth browser search & crawl CLI (Playwright)
+serpkit - stealth search & crawl CLI on CloakBrowser (source-level stealth Chromium)
+
 Usage:
   python search.py -q "search query"
-  python search.py -q "search query" -e bing
+  python search.py -q "search query" -e baidu
   python search.py -u https://example.com
   python search.py --list-engines
+
+Browser: CloakBrowser ONLY (no Playwright-bundled-Chromium backend anymore).
+If the package or license is missing, the CLI prints a step-by-step install
+guide and exits 1 — see CLOAK_HELP below.
+
+Output contract: stdout is PURE HTML — cleaned tag structure, all attributes
+removed except <a href>; --md renders Markdown instead, -u --as-text plain text.
+Engine config carries ONLY the search-URL parameter template (no extraction
+selectors: there is no JSON schema to fill anymore; --deep was dropped for the
+same reason — nothing reliably extracts result URLs anymore).
+Browser keep-alive: by default a detached server process holds CloakBrowser
+open between runs (CDP endpoint in user_data/cloak_server.json); later runs
+connect to it instead of paying startup. Manage with --server stop|status,
+disable with --server off (or SERPKIT_SERVER=off).
+Exit codes: 0 ok · 1 args/config/license · 2 Google CAPTCHA (/sorry/) · 3 page had (near) no content
 """
 
 import argparse
 import json
+import locale
 import os
 import random
 import re
 import sys
-import threading
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple
 
+# ──────────────────────────── i18n ────────────────────────────
+# Every CLI-facing string routes through t(). Language priority:
+#   SERPKIT_LANG env  >  system locale (zh*/Chinese → 简体中文, anything else → en)
+# Machine-readable surfaces (batch `<!-- -->` headers, JSON session files, exit
+# codes) are deliberately NOT translated. argparse's own builtin error wording
+# ("unrecognized arguments…") stays English — only our help strings translate.
+_STRINGS: Dict[str, Dict[str, str]] = {
+"en": {
+ "err_playwright": "[ERROR] playwright not importable — it ships as a CloakBrowser dependency; run: pip install cloakbrowser",
+ "err_bs4": "[ERROR] beautifulsoup4 not installed. Run: pip install beautifulsoup4 lxml",
+ "cloak_help": """[ERROR] CloakBrowser is required but unavailable.
+
+How to install (once):
+  1. pip install cloakbrowser
+     (pulls in playwright and this wrapper; Python >= 3.9)
+  2. cloakbrowser login
+     (free key by email, 1 concurrent session — or grab one at
+      https://cloakbrowser.dev/free ; for CI/headless set the env var
+      CLOAKBROWSER_LICENSE_KEY=cb_xxxxxxxx instead)
+  3. First serpkit run then auto-downloads the patched Chromium binary
+     (~300MB). If the download is slow from your network, give the step
+     a proxy, e.g.:
+        HTTPS_PROXY=http://127.0.0.1:7890 cloakbrowser doctor
+     (or export HTTPS_PROXY before your first serpkit call)
+
+Docs: https://github.com/CloakHQ/cloakbrowser
+""",
+ "err_cloak_start": "[ERROR] CloakBrowser failed to start: {err}",
+ "warn_server_err": "[WARN] browser server failed to start ({err}); launching directly this run.",
+ "warn_server_timeout": "[WARN] CloakBrowser server did not come up within 60s; launching directly.",
+ "warn_off_conflict": "[WARN] a persistent server is still running — with the free license (1 concurrent session) a direct launch may be denied. Use --server stop.",
+ "warn_md_missing": "[WARN] markdownify not installed (pip install markdownify); --md falls back to plain text.",
+ "warn_state_save": "[WARN] failed to save session state: {err}",
+ "info_reuse": "[INFO] reusing persistent CloakBrowser server (pid {pid}, up {up}s)",
+ "info_server_idle": "[INFO] server idle, exiting.",
+ "info_searching": "[INFO] Searching '{query}' on {engine} (CloakBrowser) ...",
+ "info_crawling": "[INFO] Crawling: {url}",
+ "info_keepopen": "[INFO] Keeping browser open, press Enter to close...",
+ "info_empty": "[INFO] 0 content (soft-fail, exit 3)",
+ "info_empty_url": "[INFO] page carried (near) no content (soft-fail, exit 3)",
+ "info_session_cleared": "[INFO] Session cleared.",
+ "info_session_none": "[INFO] No saved session found.",
+ "err_unknown_engine": "[ERROR] Unknown engine '{engine}'. Use --list-engines to see options.",
+ "err_batch_array": "[ERROR] --batch-file requires a JSON array",
+ "captcha_hit": "[CAPTCHA] Google detected unusual traffic and demands a captcha; cannot continue.",
+ "captcha_hint": "[CAPTCHA] Suggestions: change network/IP, retry after a while, or use --no-headless to solve the verification manually.",
+ "server_stopped": "[INFO] server (pid {pid}) stopped.",
+ "server_none": "[INFO] no server running.",
+ "server_none_spawn": "[INFO] no server running (it spawns on the next search).",
+ "server_status": "[INFO] server pid={pid} headless={headless} proxy={proxy} up {up}s cdp={cdp}",
+ "list_header": "\nSupported search engines (engine = name + URL template, nothing else):\n",
+ "list_shortcuts": "  Shortcuts: g=google, b=bing, ddg=duckduckgo\n",
+ "grp_global": "Global", "grp_china": "China", "grp_eastasia": "East Asia",
+ "grp_privacy": "Privacy", "grp_russia": "Russia",
+ "ap_desc": "Stealth search & crawl CLI on CloakBrowser (source-level stealth Chromium)",
+ "ap_epilog": """
+Examples:
+  python search.py -q "python asyncio tutorial"
+  python search.py -q "weather today" -e bing
+  python search.py -q "最新新闻" -e baidu --no-headless
+  python search.py -u https://example.com
+  python search.py -q "news" --md
+  python search.py --list-engines
+        """,
+ "h_query": "Search query",
+ "h_engine": "Search engine to use (default: google; see --list-engines)",
+ "h_url": "Crawl a specific URL and return clean HTML body",
+ "h_wait": "Wait for this CSS selector before extracting content (URL crawl only)",
+ "h_headed": "Run browser in headed (visible) mode",
+ "h_proxy": "Proxy URL, e.g. http://127.0.0.1:7890 or socks5://user:pass@host:port (passed straight to the CloakBrowser binary)",
+ "h_md": "Render output as Markdown instead of cleaned HTML (needs: pip install markdownify)",
+ "h_astext": "URL crawl mode (-u): return plain text; cleaned HTML by default (--md wins)",
+ "h_keepopen": "Keep browser open after results are retrieved (press Enter to close)",
+ "h_list": "List supported engines and exit",
+ "h_clear": "Delete saved session/cookies and exit",
+ "h_server": "Persistent CloakBrowser server: auto=reuse/keep a background browser across runs (default; env SERPKIT_SERVER) · off=launch & close per run · stop=kill the server · status=show pid/uptime/params",
+ "h_batch": "Batch mode: run a JSON array [{query, engine, tag}] in one browser, sequentially per engine; output one HTML block per query, failures inline",
+},
+"zh": {
+ "err_playwright": "[ERROR] 无法导入 playwright——它随 CloakBrowser 依赖安装：pip install cloakbrowser",
+ "err_bs4": "[ERROR] 未安装 beautifulsoup4。请运行：pip install beautifulsoup4 lxml",
+ "cloak_help": """[ERROR] CloakBrowser 必需但不可用。
+
+安装步骤（一次性）：
+  1. pip install cloakbrowser
+     （会一并装好 playwright 驱动与包装器；需 Python >= 3.9）
+  2. cloakbrowser login
+     （邮箱免费注册，限 1 个并发会话；或直接领取
+      https://cloakbrowser.dev/free ；CI/无终端环境请设置环境变量
+      CLOAKBROWSER_LICENSE_KEY=cb_xxxxxxxx）
+  3. serpkit 首次运行会自动下载定制 Chromium 二进制（约 300MB）。
+     若你的网络下载缓慢，先给它挂代理，例如：
+        HTTPS_PROXY=http://127.0.0.1:7890 cloakbrowser doctor
+     （或在首次调用 serpkit 前 export HTTPS_PROXY）
+
+文档：https://github.com/CloakHQ/cloakbrowser
+""",
+ "err_cloak_start": "[ERROR] CloakBrowser 启动失败：{err}",
+ "warn_server_err": "[WARN] 常驻服务启动失败（{err}）；本次改为直接启动。",
+ "warn_server_timeout": "[WARN] CloakBrowser 常驻服务 60 秒内未就绪；本次改为直接启动。",
+ "warn_off_conflict": "[WARN] 常驻服务仍在运行——免费授权仅允许 1 个并发会话，直接启动可能被拒绝。请先 --server stop。",
+ "warn_md_missing": "[WARN] 未安装 markdownify（pip install markdownify）；--md 已降级为纯文本。",
+ "warn_state_save": "[WARN] 会话状态保存失败：{err}",
+ "info_reuse": "[INFO] 复用常驻 CloakBrowser 服务（pid {pid}，已运行 {up}s）",
+ "info_server_idle": "[INFO] 服务空闲超时，退出。",
+ "info_searching": "[INFO] 正在 {engine} 搜索“{query}”（CloakBrowser）…",
+ "info_crawling": "[INFO] 正在抓取：{url}",
+ "info_keepopen": "[INFO] 保持浏览器打开，按 Enter 关闭…",
+ "info_empty": "[INFO] 无有效内容（软失败，exit 3）",
+ "info_empty_url": "[INFO] 页面几乎无可见内容（软失败，exit 3）",
+ "info_session_cleared": "[INFO] 会话已清除。",
+ "info_session_none": "[INFO] 没有已保存的会话。",
+ "err_unknown_engine": "[ERROR] 未知引擎“{engine}”。用 --list-engines 查看全部。",
+ "err_batch_array": "[ERROR] --batch-file 需要 JSON 数组",
+ "captcha_hit": "[CAPTCHA] Google 检测到异常流量并要求验证码，无法继续。",
+ "captcha_hint": "[CAPTCHA] 建议：更换网络/IP、稍后重试，或用 --no-headless 手动完成验证。",
+ "server_stopped": "[INFO] 服务（pid {pid}）已停止。",
+ "server_none": "[INFO] 没有正在运行的服务。",
+ "server_none_spawn": "[INFO] 没有正在运行的服务（下次搜索时自动启动）。",
+ "server_status": "[INFO] 服务 pid={pid} headless={headless} proxy={proxy} 已运行 {up}s cdp={cdp}",
+ "list_header": "\n支持的搜索引擎（引擎 = 名称 + URL 模板，仅此而已）：\n",
+ "list_shortcuts": "  快捷方式：g=google，b=bing，ddg=duckduckgo\n",
+ "grp_global": "全球", "grp_china": "中国", "grp_eastasia": "东亚",
+ "grp_privacy": "隐私向", "grp_russia": "俄罗斯",
+ "ap_desc": "基于 CloakBrowser（源码级隐身 Chromium）的隐身搜索与抓取 CLI",
+ "ap_epilog": """
+示例：
+  python search.py -q "Python asyncio 教程"
+  python search.py -q "今日天气" -e bing
+  python search.py -q "最新新闻" -e baidu --no-headless
+  python search.py -u https://example.com
+  python search.py -q "news" --md
+  python search.py --list-engines
+        """,
+ "h_query": "搜索关键词",
+ "h_engine": "搜索引擎（默认 google；完整列表见 --list-engines）",
+ "h_url": "爬取指定 URL，返回清洗后的 HTML body",
+ "h_wait": "提取内容前等待该 CSS 选择器出现（仅 -u 爬取模式）",
+ "h_headed": "以有头（可见窗口）模式运行浏览器",
+ "h_proxy": "代理 URL，如 http://127.0.0.1:7890 或 socks5://user:pass@host:port（直接传给 CloakBrowser 二进制）",
+ "h_md": "输出 Markdown 而非清洗 HTML（需 pip install markdownify）",
+ "h_astext": "-u 爬取模式返回纯文本；默认清洗 HTML（与 --md 同给时 --md 优先）",
+ "h_keepopen": "输出后保持浏览器打开（按 Enter 关闭）",
+ "h_list": "列出支持的引擎及 URL 模板后退出",
+ "h_clear": "删除已保存的会话/Cookie 并退出",
+ "h_server": "CloakBrowser 常驻服务：auto=跨命令复用后台浏览器（默认；env SERPKIT_SERVER）· off=每次自启自关 · stop=停止服务 · status=查看 pid/存活时长/参数",
+ "h_batch": "批量模式：在一个浏览器里顺序跑 JSON 数组 [{query, engine, tag}]，每个查询输出一个 HTML 块，失败内联",
+},
+}
+
+
+def _detect_lang() -> str:
+    env = (os.environ.get("SERPKIT_LANG") or "").strip().lower()
+    if env:
+        return "zh" if env.startswith("zh") else "en"
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):  # an explicit POSIX locale var is authoritative
+        v = (os.environ.get(var) or "").strip()
+        if v and v not in ("C", "POSIX"):
+            v = v.lower()
+            return "zh" if (v.startswith("zh") or "chinese" in v) else "en"
+    try:
+        loc = (locale.getlocale()[0] or "").lower()
+        if loc.startswith("zh") or "chinese" in loc:
+            return "zh"
+    except Exception:
+        pass
+    return "en"
+
+
+LANG = _detect_lang()
+
+
+def t(key: str, **kw) -> str:
+    """Translate + format. Unknown language falls back to English per-string."""
+    s = _STRINGS.get(LANG, _STRINGS["en"]).get(key) or _STRINGS["en"][key]
+    return s.format(**kw) if kw else s
+
 try:
-    from playwright.sync_api import sync_playwright, Page, BrowserContext, Browser
+    from playwright.sync_api import sync_playwright, Page, BrowserContext
 except ImportError:
-    print("[ERROR] playwright not installed. Run: pip install playwright && playwright install chromium")
+    print(t("err_playwright"))
     sys.exit(1)
 
 # Windows console/redirect defaults to GBK; crawled pages often contain unmappable code points,
@@ -36,9 +229,9 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 try:
-    from bs4 import BeautifulSoup, Comment, Tag, NavigableString
+    from bs4 import BeautifulSoup, Comment
 except ImportError:
-    print("[ERROR] beautifulsoup4 not installed. Run: pip install beautifulsoup4 lxml")
+    print(t("err_bs4"))
     sys.exit(1)
 
 # ─────────────────────────── Paths ────────────────────────────
@@ -47,638 +240,45 @@ USER_DATA_DIR = SCRIPT_DIR / "user_data"
 USER_DATA_DIR.mkdir(exist_ok=True)
 
 # ─────────────────────── Search Engines ───────────────────────
-ENGINES: Dict[str, Dict] = {
+# Engine config = name + search-URL template ONLY (2026-12-09 redesign). All
+# extraction selectors were dropped together with the JSON-schema output: the
+# SERP itself (cleaned HTML) is the result, so there is nothing to parse.
+# {query} is substituted with the URL-encoded query.
+ENGINES: Dict[str, Tuple[str, str]] = {
     # ── Global ──
-    "google": {
-        "name": "Google",
-        "search_url": "https://www.google.com/search?q={query}&hl=en",
-        "input_selector": 'textarea[name="q"], input[name="q"]',
-        # 2026 SERP dropped the .g wrapper (#search .g matches 0); fall back to data-hveid ancestors;
-        # require_title filters titleless hveid shells + URL dedup → back to 9 real results in tests
-        "result_containers": ["#search .g", "#rso .g", "div.g", "li.g", "div[data-hveid]"],
-        "title_sel": "h3",
-        "link_sel": "a[href]",
-        "snippet_sel": [".VwiC3b", ".s3v9rd", ".IsZvec", "[data-sncf]", ".st"],
-        "wait_for": "#search, #rso, .MBeuO, main",
-        "require_title": True,
-        # 2026 link wrapper: href=/goto?url=<protobuf token> (no plaintext); follow redirect to recover the real URL
-        "resolve_redirects": True,
-    },
-    "bing": {
-        "name": "Bing",
-        "search_url": "https://www.bing.com/search?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": ["#b_results .b_algo"],
-        "title_sel": "h2",
-        "link_sel": "h2 a",
-        "snippet_sel": [".b_caption p", ".b_algoSlug"],
-        "wait_for": "#b_results",
-    },
-    "duckduckgo": {
-        "name": "DuckDuckGo",
-        "search_url": "https://duckduckgo.com/?q={query}&kl=us-en",
-        "input_selector": 'input[name="q"]',
-        "result_containers": ['article[data-testid="result"]'],
-        "title_sel": "a[data-testid='result-title-a']",
-        "link_sel": "a[data-testid='result-title-a']",   # href is already the real URL
-        "snippet_sel": [],          # all classes are dynamic hashes; extract via snippet_nav
-        "snippet_nav": "title_h2_parent_next_sibling",   # next sibling div of the h2's parent div
-        "wait_for": 'article[data-testid="result"]',
-    },
-    "yahoo": {
-        "name": "Yahoo Search",
-        "search_url": "https://search.yahoo.com/search?p={query}",
-        "input_selector": 'input[name="p"]',
-        "result_containers": [".algo"],
-        "title_sel": "h3.title",
-        "link_sel": "a[href]",          # some results go through r.search.yahoo.com redirects, decoded in extract_results
-        "snippet_sel": ["div.compText p"],
-        "wait_for": ".algo",
-    },
-    "yandex": {
-        "name": "Yandex",
-        "search_url": "https://yandex.com/search/?text={query}",
-        "input_selector": 'input[name="text"]',
-        "result_containers": ["li.serp-item"],
-        "title_sel": "a.OrganicTitle-Link",
-        "link_sel": "a.OrganicTitle-Link",  # href is already the real URL
-        "snippet_sel": ["span.OrganicTextContentSpan", ".organic__text"],
-        "wait_for": "li.serp-item",
-    },
-    "ecosia": {
-        "name": "Ecosia",
-        "search_url": "https://www.ecosia.org/search?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": ["article.result"],
-        "title_sel": "a.result__link",
-        "link_sel": "a.result__link",   # href is already the real URL
-        "snippet_sel": ["p.web-result__description"],
-        "wait_for": "article.result",
-    },
-    "startpage": {
-        "name": "Startpage",
-        "search_url": "https://www.startpage.com/search?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": [".result"],
-        "title_sel": "a.result-title",
-        "link_sel": "a.result-title",   # href is already the real URL
-        "snippet_sel": ["p.description"],
-        "wait_for": ".result",
-    },
-    "brave": {
-        "name": "Brave Search",
-        "search_url": "https://search.brave.com/search?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": ['div.snippet[data-type="web"]'],
-        "title_sel": "div.title.search-snippet-title",
-        "link_sel": "a.l1",            # href is already the real URL
-        "snippet_sel": ["div.generic-snippet div.content", "div.content.desktop-default-regular"],
-        "wait_for": 'div.snippet[data-type="web"]',
-    },
-    "ask": {
-        "name": "Ask.com",
-        "search_url": "https://www.ask.com/web?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": [".result"],
-        "title_sel": "a.result-title-link",
-        "link_sel": "a.result-title-link",  # href is already the real URL
-        "snippet_sel": ["p.result-abstract"],
-        "wait_for": ".result",
-    },
-    "dogpile": {
-        "name": "Dogpile",
-        "search_url": "https://www.dogpile.com/serp?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": [".web-bing__result"],
-        "title_sel": "a.web-bing__title",
-        "link_sel": "a.web-bing__title",
-        "snippet_sel": [".web-bing__description"],
-        "wait_for": ".resultlist",
-    },
-    "searx": {
-        "name": "SearXNG (searx.be)",
-        "search_url": "https://searx.be/search?q={query}&format=html",
-        "input_selector": 'input[name="q"]',
-        "result_containers": [".result"],
-        "title_sel": "h3",
-        "link_sel": "h3 a",
-        "snippet_sel": [".content"],
-        "wait_for": "#results",
-    },
+    "google":     ("Google", "https://www.google.com/search?q={query}&hl=en"),
+    "bing":       ("Bing", "https://www.bing.com/search?q={query}"),
+    "duckduckgo": ("DuckDuckGo", "https://duckduckgo.com/?q={query}&kl=us-en"),
+    "yahoo":      ("Yahoo Search", "https://search.yahoo.com/search?p={query}"),
+    "yandex":     ("Yandex", "https://yandex.com/search/?text={query}"),
+    "ecosia":     ("Ecosia", "https://www.ecosia.org/search?q={query}"),
+    "startpage":  ("Startpage", "https://www.startpage.com/search?q={query}"),
+    "brave":      ("Brave Search", "https://search.brave.com/search?q={query}"),
+    "ask":        ("Ask.com", "https://www.ask.com/web?q={query}"),
+    "dogpile":    ("Dogpile", "https://www.dogpile.com/serp?q={query}"),
+    "searx":      ("SearXNG (searx.be)", "https://searx.be/search?q={query}&format=html"),
     # ── China ──
-    "baidu": {
-        "name": "Baidu",
-        "search_url": "https://www.baidu.com/s?wd={query}",
-        "input_selector": 'input[name="wd"], #kw',
-        "result_containers": ["#content_left .result", ".c-container"],
-        "title_sel": "h3",
-        "link_sel": "h3 a",
-        "snippet_sel": ['[class*="summary-text_"]', ".c-abstract", ".c-span9"],
-        "wait_for": "#content_left",
-    },
-    "sogou": {
-        "name": "Sogou",
-        "search_url": "https://www.sogou.com/web?query={query}",
-        "input_selector": 'input[name="query"], #query',
-        "result_containers": [".vrwrap"],
-        "title_sel": "h3.vr-title",
-        "link_sel": "h3.vr-title a",
-        "snippet_sel": ["div.fz-mid.space-txt", "p.star-wiki"],
-        "wait_for": ".vrwrap",
-        "base_url": "https://www.sogou.com",  # for relative /link?url= hrefs
-    },
-    "360": {
-        "name": "360 Search (so.com)",
-        "search_url": "https://www.so.com/s?q={query}",
-        "input_selector": 'input[name="q"], #input',
-        # organic results only; exclude ads / recommendations / AI cards mixed into the page
-        "result_containers": ["ul.result > li.res-list"],
-        "title_sel": "h3.res-title a",
-        "link_sel": "h3.res-title a",
-        "link_attr": "data-mdurl",   # real URL lives in data-mdurl; href is a 360 redirect link
-        "snippet_sel": [".res-list-summary", ".res-desc"],
-        "wait_for": "ul.result",
-    },
-    "shenma": {
-        "name": "Shenma (sou.com)",
-        "search_url": "https://m.sm.cn/s?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": [".result-item"],
-        "title_sel": "h3",
-        "link_sel": "a",
-        "snippet_sel": [".abstract"],
-        "wait_for": ".results",
-    },
+    "baidu":      ("Baidu", "https://www.baidu.com/s?wd={query}"),
+    "sogou":      ("Sogou", "https://www.sogou.com/web?query={query}"),
+    "360":        ("360 Search (so.com)", "https://www.so.com/s?q={query}"),
+    "shenma":     ("Shenma (sou.com)", "https://m.sm.cn/s?q={query}"),
     # ── Russia / Eastern Europe ──
-    "mail": {
-        "name": "Mail.ru Search",
-        "search_url": "https://go.mail.ru/search?q={query}",
-        "input_selector": 'input[name="q"]',
-        "result_containers": [".result__body"],
-        "title_sel": "h3",
-        "link_sel": "a",
-        "snippet_sel": [".result__annotation"],
-        "wait_for": ".results",
-    },
+    "mail":       ("Mail.ru Search", "https://go.mail.ru/search?q={query}"),
     # ── Korea / Japan ──
-    "naver": {
-        "name": "Naver",
-        "search_url": "https://search.naver.com/search.naver?query={query}",
-        "input_selector": 'input[name="query"]',
-        "result_containers": [".total_wrap", ".g_highlight"],
-        "title_sel": "a.total_tit",
-        "link_sel": "a.total_tit",
-        "snippet_sel": [".dsc_txt_wrap"],
-        "wait_for": "#main_pack",
-    },
-    "yahoo_jp": {
-        "name": "Yahoo Japan",
-        "search_url": "https://search.yahoo.co.jp/search?p={query}",
-        "input_selector": 'input[name="p"]',
-        "result_containers": [".w"],
-        "title_sel": "h3",
-        "link_sel": "h3 a",
-        "snippet_sel": [".hd"],
-        "wait_for": "#contents",
-    },
+    "naver":      ("Naver", "https://search.naver.com/search.naver?query={query}"),
+    "yahoo_jp":   ("Yahoo Japan", "https://search.yahoo.co.jp/search?p={query}"),
     # ── Privacy-focused ──
-    "metager": {
-        "name": "MetaGer",
-        "search_url": "https://metager.org/meta/meta.ger3?eingabe={query}",
-        "input_selector": 'input[name="eingabe"]',
-        "result_containers": [".result"],
-        "title_sel": "h2",
-        "link_sel": "a.result-link",
-        "snippet_sel": [".result-description"],
-        "wait_for": ".results",
-    },
-    "swisscows": {
-        "name": "Swisscows",
-        "search_url": "https://swisscows.com/en/web?query={query}",
-        "input_selector": 'input[name="query"]',
-        "result_containers": [".web-results article"],
-        "title_sel": "h2",
-        "link_sel": "a",
-        "snippet_sel": [".description"],
-        "wait_for": ".web-results",
-    },
+    "metager":    ("MetaGer", "https://metager.org/meta/meta.ger3?eingabe={query}"),
+    "swisscows":  ("Swisscows", "https://swisscows.com/en/web?query={query}"),
 }
 
 # Aliases
-ENGINES["ddg"] = ENGINES["duckduckgo"]
 ENGINES["g"] = ENGINES["google"]
 ENGINES["b"] = ENGINES["bing"]
+ENGINES["ddg"] = ENGINES["duckduckgo"]
 
-# ──────────────────────── Stealth JS ──────────────────────────
-STEALTH_INIT_SCRIPT = """
-() => {
-    // Remove webdriver flag
-    Object.defineProperty(navigator, 'webdriver', {
-        get: () => false,
-        configurable: true
-    });
-
-    // Mock plugins
-    const makePluginArray = () => {
-        const plugins = [
-            { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-            { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai', description: '' },
-            { name: 'Native Client', filename: 'internal-nacl-plugin', description: '' },
-        ];
-        const arr = plugins.map(p => {
-            const plugin = Object.create(Plugin.prototype);
-            Object.defineProperty(plugin, 'name', { get: () => p.name });
-            Object.defineProperty(plugin, 'filename', { get: () => p.filename });
-            Object.defineProperty(plugin, 'description', { get: () => p.description });
-            Object.defineProperty(plugin, 'length', { get: () => 1 });
-            return plugin;
-        });
-        arr.__proto__ = PluginArray.prototype;
-        return arr;
-    };
-    try {
-        Object.defineProperty(navigator, 'plugins', { get: makePluginArray });
-    } catch(e) {}
-
-    // Mock languages (placeholder injected by create_context per engine region)
-    Object.defineProperty(navigator, 'languages', {
-        get: () => __NAV_LANGS__,
-    });
-
-    // Mock platform
-    try {
-        Object.defineProperty(navigator, 'platform', {
-            get: () => 'Win32',
-        });
-    } catch(e) {}
-
-    // Mock hardwareConcurrency
-    try {
-        Object.defineProperty(navigator, 'hardwareConcurrency', {
-            get: () => 8,
-        });
-    } catch(e) {}
-
-    // Mock deviceMemory
-    try {
-        Object.defineProperty(navigator, 'deviceMemory', {
-            get: () => 8,
-        });
-    } catch(e) {}
-
-    // Chrome runtime mock
-    if (!window.chrome) {
-        window.chrome = {
-            app: { isInstalled: false, InstallState: {}, RunningState: {} },
-            runtime: {
-                PlatformOs: { MAC: 'mac', WIN: 'win', ANDROID: 'android', CROS: 'cros', LINUX: 'linux', OPENBSD: 'openbsd' },
-                PlatformArch: { ARM: 'arm', X86_32: 'x86-32', X86_64: 'x86-64' },
-                RequestUpdateCheckStatus: { THROTTLED: 'throttled', NO_UPDATE: 'no_update', UPDATE_AVAILABLE: 'update_available' },
-                OnInstalledReason: { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update', SHARED_MODULE_UPDATE: 'shared_module_update' },
-                OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
-                connect: () => {},
-                sendMessage: () => {},
-            },
-            csi: () => {},
-            loadTimes: () => ({
-                commitLoadTime: 0,
-                connectionInfo: 'h2',
-                finishDocumentLoadTime: 0,
-                finishLoadTime: 0,
-                firstPaintAfterLoadTime: 0,
-                firstPaintTime: 0,
-                navigationType: 'Other',
-                npnNegotiatedProtocol: 'h2',
-                requestTime: Date.now() / 1000,
-                startLoadTime: 0,
-                wasAlternateProtocolAvailable: false,
-                wasFetchedViaSpdy: true,
-                wasNpnNegotiated: true,
-            }),
-        };
-    }
-
-    // Permissions override
-    const originalQuery = window.navigator.permissions && window.navigator.permissions.query;
-    if (originalQuery) {
-        window.navigator.permissions.query = (parameters) =>
-            parameters.name === 'notifications'
-                ? Promise.resolve({ state: Notification.permission })
-                : originalQuery(parameters);
-    }
-
-    // Canvas fingerprint noise
-    const toBlob = HTMLCanvasElement.prototype.toBlob;
-    const toDataURL = HTMLCanvasElement.prototype.toDataURL;
-    const getImageData = CanvasRenderingContext2D.prototype.getImageData;
-    const noisify = (canvas, ctx) => {
-        const shift = { r: Math.floor(Math.random()*10)-5, g: Math.floor(Math.random()*10)-5, b: Math.floor(Math.random()*10)-5, a: 0 };
-        const width = canvas.width, height = canvas.height;
-        if (width && height) {
-            const imageData = ctx.getImageData(0, 0, width, height);
-            for (let i = 0; i < imageData.data.length; i += 4) {
-                imageData.data[i] = imageData.data[i] + shift.r;
-                imageData.data[i+1] = imageData.data[i+1] + shift.g;
-                imageData.data[i+2] = imageData.data[i+2] + shift.b;
-            }
-            ctx.putImageData(imageData, 0, 0);
-        }
-    };
-    HTMLCanvasElement.prototype.toDataURL = function(type) {
-        noisify(this, this.getContext('2d'));
-        return toDataURL.apply(this, arguments);
-    };
-
-    // WebGL vendor/renderer override
-    const getParameter = WebGLRenderingContext.prototype.getParameter;
-    WebGLRenderingContext.prototype.getParameter = function(parameter) {
-        if (parameter === 37445) return 'Intel Inc.';
-        if (parameter === 37446) return 'Intel Iris OpenGL Engine';
-        return getParameter.call(this, parameter);
-    };
-    try {
-        const getParameter2 = WebGL2RenderingContext.prototype.getParameter;
-        WebGL2RenderingContext.prototype.getParameter = function(parameter) {
-            if (parameter === 37445) return 'Intel Inc.';
-            if (parameter === 37446) return 'Intel Iris OpenGL Engine';
-            return getParameter2.call(this, parameter);
-        };
-    } catch(e) {}
-}
-"""
-
-# ──────────────────────── User Agents ─────────────────────────
-# Deprecated: UA/Sec-Ch-Ua are now derived from the real browser.version() in create_context —
-# hardcoding Chrome/120-122 contradicts the runtime engine version (itself a detection signal)
-# and goes stale every Chromium release. Kept as an empty list only for external import compat.
-USER_AGENTS: List[str] = []
-
-VIEWPORTS = [
-    {"width": 1920, "height": 1080},
-    {"width": 1366, "height": 768},
-    {"width": 1440, "height": 900},
-    {"width": 1536, "height": 864},
-    {"width": 1280, "height": 800},
-]
-
-
-# ──────────────────────── HTML Cleaner ────────────────────────
-
-# Tags removed wholesale (non-presentational)
-_REMOVE_TAGS = {
-    "script", "noscript", "style", "link", "meta",
-    "img", "picture", "source", "svg", "canvas",
-    "video", "audio", "track",
-    "iframe", "frame", "frameset", "embed", "object", "param",
-    "map", "area",
-    "template", "slot", "shadow",
-    "figure", "figcaption",  # usually wrap images
-    "input", "button", "select", "option", "optgroup",
-    "textarea", "form", "label", "fieldset", "legend",
-    "dialog", "menu",
-}
-
-# Whitelisted attributes per tag (all other attributes, incl. custom ones, are stripped)
-_KEEP_ATTRS: Dict[str, set] = {
-    "a":         set(),
-    "td":        {"colspan", "rowspan"},
-    "th":        {"colspan", "rowspan", "scope"},
-    "ol":        {"start", "type"},
-    "li":        {"value"},
-    "blockquote":{"cite"},
-    "q":         {"cite"},
-    "time":      {"datetime"},
-    "data":      {"value"},
-    "ins":       {"datetime"},
-    "del":       {"datetime"},
-}
-
-
-def _is_empty_tag(tag: Tag) -> bool:
-    """Whether the tag holds no meaningful content (no text, no useful children)."""
-    return not tag.get_text(strip=True)
-
-
-
-def _remove_empty_tags(soup) -> None:
-    """
-    Iteratively remove content-less tags until stable.
-    Each pass works bottom-up so parents become removable once children are cleared.
-    Void elements (br/hr/wbr) have no children but are presentational — kept.
-    """
-    VOID_ELEMENTS = {"br", "hr", "wbr"}
-    changed = True
-    while changed:
-        changed = False
-        for tag in soup.find_all(True):
-            if tag.name in VOID_ELEMENTS:
-                continue
-            if _is_empty_tag(tag):
-                tag.decompose()
-                changed = True
-
-
-def clean_html(html: str) -> str:
-    """
-    Deep-clean HTML down to presentational text structure:
-    - remove all non-presentational tags (script/style/img/svg/iframe, ...)
-    - strip all attributes (keeping only a few semantically necessary ones)
-    - remove empty tags recursively
-    - return only the <body> content, compressed
-    """
-    soup = BeautifulSoup(html, "lxml")
-
-    # 1. Remove non-presentational tags entirely (with their subtrees)
-    for tag_name in _REMOVE_TAGS:
-        for tag in soup.find_all(tag_name):
-            tag.decompose()
-
-    # 2. Strip attributes from all remaining elements (keep the whitelist)
-    for tag in soup.find_all(True):
-        allowed = _KEEP_ATTRS.get(tag.name, set())
-        tag.attrs = {k: v for k, v in tag.attrs.items() if k in allowed}
-
-    # 3. Remove HTML comments
-    for comment in soup.find_all(string=lambda t: isinstance(t, Comment)):
-        comment.extract()
-
-    # 4. Remove empty tags recursively (bottom-up until stable)
-    _remove_empty_tags(soup)
-
-    # 5. Return only the body content
-    body = soup.find("body")
-    raw = str(body) if body else str(soup)
-
-    # 6. Compress HTML: collapse whitespace/newlines, drop gaps between tags
-    compressed = re.sub(r'>\s+<', '><', raw)        # whitespace between tags
-    compressed = re.sub(r'\s{2,}', ' ', compressed)  # runs of whitespace inside tags
-    return compressed.strip()
-
-
-# ─────────────────────── Result Parsing ───────────────────────
-def extract_results(page: Page, engine_cfg: Dict, max_results: int = 10) -> List[Dict]:
-    """Extract search results from the current page."""
-    results = []
-    html = page.content()
-    soup = BeautifulSoup(html, "lxml")
-
-    containers = []
-    for sel in engine_cfg["result_containers"]:
-        found = soup.select(sel)
-        if found:
-            containers = found
-            break
-
-    for container in containers:  # do NOT pre-slice [:max_results]: require_title/dedup filter out leading shells (e.g. Google's hveid wrappers), pre-slicing can yield 0 results
-        if len(results) >= max_results:
-            break
-        title = ""
-        url = ""
-        snippet = ""
-
-        # Title
-        title_el = container.select_one(engine_cfg["title_sel"])
-        if title_el:
-            title = title_el.get_text(strip=True)
-
-        # URL
-        link_sel = engine_cfg["link_sel"]
-        link_attr = engine_cfg.get("link_attr", "href")  # defaults to href, configurable (e.g. data-mdurl)
-        link_el = container.select_one(link_sel)
-        if link_el:
-            href = link_el.get(link_attr) or link_el.get("href", "")
-            if href and not href.startswith("#"):
-                # Clean Google redirect URLs
-                if "google.com/url?" in href:
-                    m = re.search(r"[?&]url=([^&]+)", href)
-                    if m:
-                        href = urllib.parse.unquote(m.group(1))
-                elif href.startswith("/url?"):
-                    m = re.search(r"[?&]url=([^&]+)", href)
-                    if m:
-                        href = urllib.parse.unquote(m.group(1))
-                # Clean Yahoo redirect URLs (r.search.yahoo.com/.../RU=<encoded-url>/...)
-                elif "r.search.yahoo.com" in href:
-                    m = re.search(r"[/;]RU=([^/;]+)", href)
-                    if m:
-                        href = urllib.parse.unquote(m.group(1))
-                # Resolve relative URLs (e.g. Sogou /link?url=...)
-                elif href.startswith("/") and engine_cfg.get("base_url"):
-                    href = engine_cfg["base_url"] + href
-                url = href
-
-        # Snippet — prefer snippet_nav traversal, fall back to snippet_sel
-        snippet_nav = engine_cfg.get("snippet_nav", "")
-        if snippet_nav == "title_h2_parent_next_sibling":
-            # DuckDuckGo: a[data-testid=result-title-a] -> h2 -> div(title wrapper) -> next div = snippet
-            title_a_el = container.select_one(engine_cfg["title_sel"])
-            if title_a_el:
-                h2 = title_a_el.find_parent("h2")
-                title_wrapper = h2.find_parent("div") if h2 else None
-                snip_div = title_wrapper.find_next_sibling("div") if title_wrapper else None
-                if snip_div:
-                    snippet = snip_div.get_text(strip=True)
-        if not snippet:
-            for snip_sel in engine_cfg["snippet_sel"]:
-                snip_el = container.select_one(snip_sel)
-                if snip_el:
-                    snippet = snip_el.get_text(strip=True)
-                    break
-
-        if engine_cfg.get("require_title") and not title:
-            continue
-        if title or url:
-            if url and any(url == r["url"] for r in results):  # nested containers re-frame the same result
-                continue
-            results.append({"title": title, "url": url, "snippet": snippet})
-
-    if engine_cfg.get("resolve_redirects"):
-        results = _resolve_wrapped_urls(page, results)
-    return results
-
-
-def _resolve_wrapped_urls(page: Page, results: List[Dict]) -> List[Dict]:
-    """Recover real URLs from google's new /goto?url=<token> wrappers: follow one redirect.
-
-    Prefers a real tab goto (full browser fingerprint; survives both 30x and JS redirects);
-    context.request.get is flagged as fingerprint-less by Google's risk control (6/6 failed in
-    the 2026-09-30 field test) and is kept only as a fallback when tab creation fails.
-    On failure the original token URL is kept — serial deep crawl still resolves it same-origin.
-    """
-    def is_real_url(u: str) -> bool:
-        return bool(u) and u.startswith("http") and "/goto" not in u \
-            and "/search?" not in u and "/url?" not in u \
-            and not u.startswith("chrome-error") and not u.startswith("data:")
-
-    resolver: Optional[Page] = None
-    try:
-        resolver = page.context.new_page()
-    except Exception:
-        pass
-
-    try:
-        for r in results:
-            href = r.get("url") or ""
-            if href.startswith("/goto?") or href.startswith("/url?"):
-                href = "https://www.google.com" + href
-            if "/goto?url=" not in href:
-                continue
-            for attempt in range(2):
-                try:
-                    if resolver:
-                        resolver.goto(href, wait_until="domcontentloaded", timeout=15000)
-                        # may be a JS redirect after the 30x; poll briefly until the URL leaves the wrapper
-                        deadline = time.time() + 3
-                        final = resolver.url
-                        while not is_real_url(final) and time.time() < deadline:
-                            time.sleep(0.3)
-                            final = resolver.url
-                        if is_real_url(final):
-                            r["url"] = final
-                            break
-                    else:
-                        resp = page.context.request.get(href, timeout=15000)
-                        if resp.ok and is_real_url(resp.url):
-                            r["url"] = resp.url
-                            break
-                except Exception:
-                    pass
-            human_delay(250, 550)  # pace the per-link gotos for google
-    finally:
-        if resolver:
-            try:
-                resolver.close()
-            except Exception:
-                pass
-    return results
-
-
-# ───────────────────── Browser Setup ──────────────────────────
-def _parse_proxy(proxy_url: str) -> dict:
-    """
-    Parse a proxy URL into a Playwright proxy dict.
-    Supported formats:
-      http://host:port
-      http://user:pass@host:port
-      socks5://host:port
-      socks5://user:pass@host:port
-    """
-    parsed = urllib.parse.urlparse(proxy_url)
-    scheme = parsed.scheme or "http"
-    host = parsed.hostname or ""
-    port = parsed.port
-    server = f"{scheme}://{host}" + (f":{port}" if port else "")
-    proxy: dict = {"server": server}
-    if parsed.username:
-        proxy["username"] = urllib.parse.unquote(parsed.username)
-    if parsed.password:
-        proxy["password"] = urllib.parse.unquote(parsed.password)
-    return proxy
-
-
-# Match locale/timezone/languages to the engine's region: a "US browser" hitting Chinese
-# engines is an anomalous fingerprint (one trigger of baidu's session-wide rate limiting in the
-# 2026-09-30 field test) — make requests look like local users.
+# locale, timezone, languages per engine region (goes to the CloakBrowser
+# binary as --lang / fingerprint-timezone; NOT an extraction rule)
 REGION_I18N: Dict[str, Tuple[str, str, List[str]]] = {
     "baidu": ("zh-CN", "Asia/Shanghai", ["zh-CN", "zh"]),
     "sogou": ("zh-CN", "Asia/Shanghai", ["zh-CN", "zh"]),
@@ -691,102 +291,335 @@ REGION_I18N: Dict[str, Tuple[str, str, List[str]]] = {
 }
 DEFAULT_I18N: Tuple[str, str, List[str]] = ("en-US", "America/New_York", ["en-US", "en"])
 
-
-def _browser_major(browser) -> str:
-    """browser.version is an attribute (str) in current Playwright; also tolerate a callable."""
-    v = browser.version() if callable(getattr(browser, "version", None)) else getattr(browser, "version", "")
+def _cloak():
+    """Import cloakbrowser or die with the install tutorial."""
     try:
-        return str(v).split(".")[0]
+        import cloakbrowser
+        return cloakbrowser
+    except ImportError:
+        print(t("cloak_help"), file=sys.stderr)
+        sys.exit(1)
+
+
+# ───────────────────────── HTML Cleaning ──────────────────────
+# Style/script/metadata tags: removed wholesale. Everything else (structure, form
+# elements, media placeholders…) is KEPT — output contract since the 2026-12-09
+# redesign is "pure HTML tags": the only other cuts are attributes and comments.
+_DROP_TAGS = {
+    "script", "noscript", "style", "link", "meta", "template", "slot",
+}
+
+
+def clean_html(html: str) -> str:
+    """
+    Strip a page down to pure tag structure (no result schema, no JSON):
+    - remove style/script/meta tags (incl. all stylesheets & inline CSS subtrees)
+    - remove ALL attributes (class/id/style/data-*/event handlers/trackers…),
+      EXCEPT <a href> — links must survive for citation tracing
+    - remove HTML comments
+    - return only the <body> content, compressed
+    """
+    soup = BeautifulSoup(html, "lxml")
+
+    # 1. Drop style/script noise tags with their subtrees
+    for tag_name in _DROP_TAGS:
+        for tag in soup.find_all(tag_name):
+            tag.decompose()
+
+    # 2. Strip attributes from every element; keep only href on <a>
+    for tag in soup.find_all(True):
+        if tag.name == "a" and tag.has_attr("href"):
+            tag.attrs = {"href": tag["href"]}
+        else:
+            tag.attrs = {}
+
+    # 3. Remove HTML comments
+    for comment in soup.find_all(string=lambda t: isinstance(t, Comment)):
+        comment.extract()
+
+    # 4. Return only the body content
+    body = soup.find("body")
+    raw = str(body) if body else str(soup)
+
+    # 5. Compress HTML: collapse whitespace/newlines, drop gaps between tags
+    compressed = re.sub(r'>\s+<', '><', raw)        # whitespace between tags
+    compressed = re.sub(r'\s{2,}', ' ', compressed)  # runs of whitespace inside tags
+    return compressed.strip()
+
+
+def _html_to_text(html: str) -> str:
+    """Cleaned HTML → plain text: LLM consumers don't need angle brackets, saves ~half the tokens."""
+    soup = BeautifulSoup(html, "lxml")
+    for junk in soup(["nav", "header", "footer", "aside", "form", "noscript"]):
+        junk.decompose()
+    text = soup.get_text("\n")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text.strip()
+
+
+MD_MODE = False  # set by --md in main(); renders the final cleaned HTML as Markdown
+_md_warned = [False]
+
+
+def html_to_markdown(html: str) -> str:
+    """Cleaned HTML → Markdown. No schema assumptions — markdownify maps the tags it
+    knows (h1-6/a/table/ul/…) and degrades anything unknown to bare text ("见招拆招")."""
+    try:
+        from markdownify import markdownify as _md
+    except ImportError:
+        if not _md_warned[0]:
+            _md_warned[0] = True
+            print(t("warn_md_missing"), file=sys.stderr)
+        return _html_to_text(html)
+    out = _md(html, heading_style="ATX", bullets="-")
+    out = re.sub(r"!\[[^\]]*\]\(\s*\)", "", out)  # src-less <img> (attrs stripped) → drop empty image links
+    out = re.sub(r"\[\s*\]\([^)]*\)", "", out)     # links left with no visible text after the above
+    out = re.sub(r"\n{3,}", "\n\n", out)            # nesting-div noise → tidy paragraph breaks
+    return out.strip()
+
+
+def _fmt(html: str) -> str:
+    """Final document renderer at every stdout funnel point."""
+    return html_to_markdown(html) if MD_MODE else html
+
+
+def _content_size(doc: str) -> int:
+    """Rough visible-text length of an output document — the extraction-free
+    stand-in for the old "N results" check behind exit code 3."""
+    txt = re.sub(r"<[^>]+>|[#*\-\[\]()|`]", "", doc)
+    return len(re.sub(r"\s+", "", txt))
+
+
+# ─────────────────────── Persistent Server ────────────────────
+# CloakBrowser startup (~2-4s + license handshake) is paid once per MACHINE,
+# not once per CLI call: the first run spawns a detached server process that
+# keeps the browser alive and publishes its CDP endpoint in cloak_server.json;
+# later runs connect_over_cdp to it and only disconnect on exit (the browser
+# stays up). --server off = old per-run launch. The server self-exits after
+# SERPKIT_IDLE_TTL seconds (default 900) without a client touching it.
+# Server state lives next to the session file: ASX_STATE_FILE isolates it for
+# concurrent callers (same directory semantics as _storage_state_path()).
+_STATE_DIR = Path(os.environ["ASX_STATE_FILE"]).parent if os.environ.get("ASX_STATE_FILE") else USER_DATA_DIR
+SERVER_STATE = _STATE_DIR / "cloak_server.json"
+SERVER_LOCK = _STATE_DIR / "cloak_server.lock"
+SERVER_MODE = os.environ.get("SERPKIT_SERVER", "auto").lower()  # auto|off; flag wins
+
+
+def _read_server_state() -> Optional[dict]:
+    try:
+        return json.loads(SERVER_STATE.read_text(encoding="utf-8"))
     except Exception:
-        return "122"
+        return None
 
 
-def _accept_lang(languages: List[str]) -> str:
-    parts = [languages[0]] + [f"{l};q=0.9" for l in languages[1:]]
-    if not any(l.startswith("en") for l in languages):
-        parts.append("en;q=0.7")
-    return ",".join(parts)
+def _write_server_state(st: dict) -> None:
+    tmp = SERVER_STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st), encoding="utf-8")
+    os.replace(tmp, SERVER_STATE)
 
 
+def _kill_server(pid: Optional[int]) -> None:
+    if not pid:
+        return
+    try:
+        if os.name == "nt":
+            import subprocess
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            os.kill(pid, 15)  # SIGTERM
+    except Exception:
+        pass
+
+
+def _free_port() -> int:
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _spawn_server(params: dict) -> None:
+    """Start the detached server process; params carry the launch choices it must match."""
+    import subprocess
+    params["port"] = _free_port()
+    _write_server_state(params)
+    DETACHED = (0x00000008 | 0x00000200) if os.name == "nt" else 0
+    devnull = open(os.devnull, "ab")
+    subprocess.Popen([sys.executable, str(SCRIPT_DIR / "search.py"), "--__serve"],
+                     stdout=devnull, stderr=devnull, stdin=subprocess.DEVNULL,
+                     creationflags=DETACHED, close_fds=True)
+
+
+def _server_browser(pw, headless: bool, proxy_url: Optional[str]):
+    """Browser connected to the persistent server, or None → caller launches directly.
+    proxy/headless are baked into the BINARY at launch, so a param mismatch replaces
+    the server; a dead ws respawns."""
+    params = {"headless": bool(headless), "proxy": proxy_url or None}
+    st = _read_server_state()
+    if st and st.get("cdp"):
+        if (bool(st.get("headless")) == bool(headless)
+                and (st.get("proxy") or None) == (proxy_url or None)):
+            try:
+                browser = pw.chromium.connect_over_cdp(st["cdp"], timeout=3000)
+                st["last_seen"] = time.time()
+                _write_server_state(st)
+                print(t("info_reuse", pid=st.get("pid"),
+                        up=int(time.time() - st.get("started", time.time()))), file=sys.stderr)
+                return browser
+            except Exception:
+                pass  # dead/vanished → respawn below
+        _kill_server(st.get("pid"))
+        SERVER_STATE.unlink(missing_ok=True)
+    # spawn (O_EXCL lock keeps racing processes to ONE server; loser waits for the winner)
+    got_lock = False
+    try:
+        fd = os.open(str(SERVER_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        got_lock = True
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        _spawn_server(params)
+    except FileExistsError:
+        pass
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        st = _read_server_state()
+        if st and st.get("error"):
+            if got_lock:
+                SERVER_LOCK.unlink(missing_ok=True)
+            print(t("warn_server_err", err=st["error"][:160]), file=sys.stderr)
+            return None
+        if st and st.get("cdp") and bool(st.get("headless")) == bool(headless) \
+                and (st.get("proxy") or None) == (proxy_url or None):
+            try:
+                browser = pw.chromium.connect_over_cdp(st["cdp"], timeout=5000)
+                if got_lock:
+                    SERVER_LOCK.unlink(missing_ok=True)
+                print(t("info_reuse", pid=st.get("pid"),
+                        up=int(time.time() - st.get("started", time.time()))), file=sys.stderr)
+                return browser
+            except Exception:
+                pass
+        time.sleep(0.5)
+    if got_lock:
+        SERVER_LOCK.unlink(missing_ok=True)
+    print(t("warn_server_timeout"), file=sys.stderr)
+    return None
+
+
+def _serve_main() -> None:
+    """Hidden --__serve mode: own the browser, publish its CDP endpoint, exit on idle
+    (or when superseded by a server with different launch params)."""
+    st = _read_server_state() or {"headless": True, "proxy": None}
+    ttl = int(os.environ.get("SERPKIT_IDLE_TTL", "900"))
+    with sync_playwright() as pw:
+        cb = _cloak()
+        port = st.get("port") or _free_port()
+        try:
+            # --remote-debugging-port coexists with Playwright's own transport
+            # (probed 2026-12-09 on the patched binary): it opens a SECOND CDP
+            # socket clients connect_over_cdp to, without stealing pipe ownership.
+            opts = cb.build_launch_options(headless=bool(st.get("headless")),
+                                           proxy=st.get("proxy") or None,
+                                           args=[f"--remote-debugging-port={port}"])
+            browser = pw.chromium.launch(**opts)
+            cb.guard_browser(browser, opts)
+        except BaseException as e:
+            _write_server_state({**st, "error": f"{type(e).__name__}: {e}"})
+            SERVER_LOCK.unlink(missing_ok=True)
+            sys.exit(1)
+        _write_server_state({**st, "pid": os.getpid(), "cdp": f"http://127.0.0.1:{port}",
+                             "started": time.time(), "last_seen": time.time()})
+        SERVER_LOCK.unlink(missing_ok=True)
+        try:
+            while True:
+                time.sleep(5)
+                cur = _read_server_state() or {}
+                if cur.get("pid") != os.getpid():
+                    break  # superseded
+                if time.time() - float(cur.get("last_seen", cur.get("started", 0))) > ttl:
+                    print(t("info_server_idle"), file=sys.stderr)
+                    break
+        finally:
+            try:
+                browser.close()
+            finally:
+                cur = _read_server_state()
+                if cur and cur.get("pid") == os.getpid():
+                    SERVER_STATE.unlink(missing_ok=True)
+
+
+# ───────────────────────── Browser Layer ──────────────────────
 def create_context(
     playwright_instance,
     headless: bool,
     proxy_url: Optional[str] = None,
     engine_key: Optional[str] = None,
     state_path: Optional[Path] = None,
-) -> Tuple[Browser, BrowserContext]:
-    """state_path: explicit session file for thread/lane isolation (the env var is process-wide, useless across threads)."""
-    viewport = random.choice(VIEWPORTS)
+) -> Tuple[object, BrowserContext, bool]:
+    """Returns (browser, context, remote). remote=True means the browser belongs to
+    the persistent server: callers must close the CONTEXT but NEVER the BROWSER.
+    state_path: explicit session file for isolation (the env var is process-wide)."""
+    cb = _cloak()
     locale, tz, langs = REGION_I18N.get((engine_key or "").lower(), DEFAULT_I18N)
-    accept_lang = _accept_lang(langs)
 
-    # PW_CHROME: path to a system Chrome binary (fingerprint "more real" than bundled Chromium); default when unset
-    _chrome = os.environ.get("PW_CHROME")
-    browser = playwright_instance.chromium.launch(
-        headless=headless,
-        executable_path=_chrome if _chrome and Path(_chrome).exists() else None,
-        args=[
-            # AutomationControlled is all anti-automation needs here; previously disabling
-            # same-origin/site isolation and allowing mixed content was pointless for SERP
-            # crawling and stripped real defenses on untrusted result links (removed in the
-            # 2026-09-30 security audit). --no-sandbox stays: container/root compat, not a web boundary.
-            "--no-sandbox",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-dev-shm-usage",
-            f"--lang={langs[0]}",
-        ],
-    )
+    browser = None
+    remote = False
+    if SERVER_MODE != "off":
+        browser = _server_browser(playwright_instance, headless, proxy_url)
+        remote = browser is not None
+    if browser is None:
+        if SERVER_MODE == "off" and (_read_server_state() or {}).get("cdp"):
+            print(t("warn_off_conflict"), file=sys.stderr)
+        # build_launch_options: the official hook for callers that own the Playwright
+        # instance, so no nested sync_playwright driver. Proxy/locale/timezone go to
+        # the BINARY (--proxy-server, --lang, fingerprint timezone): a source-level
+        # patched Chromium needs no JS stealth, and spoofing on top would contradict
+        # its own coherent fingerprint.
+        try:
+            opts = cb.build_launch_options(headless=headless, proxy=proxy_url or None,
+                                           locale=locale, timezone=tz)
+            browser = playwright_instance.chromium.launch(**opts)
+        except Exception as e:
+            lic = None
+            try:
+                lic = cb.license_error_from(e, opts)
+            except Exception:
+                pass
+            print(t("err_cloak_start", err=lic or e), file=sys.stderr)
+            print(t("cloak_help"), file=sys.stderr)
+            sys.exit(1)
+        cb.guard_browser(browser, opts)  # session-cap denial → clear error, not bare "Target closed"
 
-    # UA/client-hints derived from the real Chromium version: hardcoding v122 contradicts
-    # the runtime fingerprint, is itself a detection tell, and goes stale monthly (2026-09-30 audit).
-    major = _browser_major(browser)
-    ua = random.choice([
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
-    ])
+    # On a server-owned browser locale/timezone ride the CONTEXT (binary flags were
+    # fixed at server spawn); on a direct launch they're on the binary anyway —
+    # passing them again is harmless and keeps both paths' behavior aligned.
+    context = browser.new_context(locale=locale, timezone_id=tz,
+                                  storage_state=_load_storage_state(state_path))
+    return browser, context, remote
 
-    ctx_kwargs: dict = dict(
-        user_agent=ua,
-        viewport=viewport,
-        locale=locale,
-        timezone_id=tz,
-        permissions=[],
-        java_script_enabled=True,
-        extra_http_headers={
-            "Accept-Language": accept_lang,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Sec-Ch-Ua": f'"Chromium";v="{major}", "Not(A:Brand";v="24", "Google Chrome";v="{major}"',
-            "Sec-Ch-Ua-Mobile": "?0",
-            "Sec-Ch-Ua-Platform": '"Windows"',
-            "Sec-Fetch-Dest": "document",
-            "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Site": "none",
-            "Sec-Fetch-User": "?1",
-            "Upgrade-Insecure-Requests": "1",
-        },
-        storage_state=_load_storage_state(state_path),
-    )
 
-    if proxy_url:
-        ctx_kwargs["proxy"] = _parse_proxy(proxy_url)
-
-    context = browser.new_context(**ctx_kwargs)
-
-    # Inject stealth script on every new page (navigator.languages injected per engine region)
-    context.add_init_script(STEALTH_INIT_SCRIPT.replace("__NAV_LANGS__", json.dumps(langs)))
-
-    return browser, context
+def _close_context(context: BrowserContext, browser, remote: bool) -> None:
+    """Uniform teardown: persist session, drop the per-run context; the shared
+    server browser is only disconnected (via pw stop), never closed."""
+    try:
+        _save_storage_state(context)
+    finally:
+        try:
+            context.close()
+        finally:
+            if not remote:
+                browser.close()
 
 
 def _storage_state_path() -> Path:
     # ASX_STATE_FILE lets concurrent callers isolate session state (multi-process per engine); original behavior when unset
     override = os.environ.get("ASX_STATE_FILE")
     if override:
-        p = Path(override)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        return p
+        return Path(override)
     return USER_DATA_DIR / "storage_state.json"
 
 
@@ -797,287 +630,78 @@ def _load_storage_state(path: Optional[Path] = None) -> Optional[dict]:
             with open(p, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
-            pass
+            return None
     return None
 
 
 def _save_storage_state(context: BrowserContext, path: Optional[Path] = None) -> None:
+    p = path or _storage_state_path()
     try:
-        state = context.storage_state()
-        p = path or _storage_state_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+        context.storage_state(path=str(p))
+    except Exception as e:
+        print(t("warn_state_save", err=e), file=sys.stderr)
 
 
 def human_delay(min_ms: int = 300, max_ms: int = 1200) -> None:
-    time.sleep(random.uniform(min_ms / 1000, max_ms / 1000))
+    """Random pause mimicking reading/interaction pacing."""
+    time.sleep(random.randint(min_ms, max_ms) / 1000)
 
 
-# ─────────────────── CAPTCHA Detection ───────────────────────
-def check_google_captcha(page: Page) -> None:
-    """Detect Google CAPTCHA / unusual traffic page and exit immediately if found."""
-    current_url = page.url
-
-    # URL-based detection: Google redirects to /sorry/ on CAPTCHA
-    if "google.com/sorry/" in current_url or "sorry/index" in current_url:
-        print("[CAPTCHA] Google detected unusual traffic and demands a CAPTCHA; cannot continue searching.", file=sys.stderr)
-        print("[CAPTCHA] Suggestion: change network/IP, or use --no-headless to solve the challenge manually and retry.", file=sys.stderr)
-        sys.exit(2)
-
-    # DOM-based detection
-    captcha_signals = [
-        "#captcha-form",           # /sorry/ page form
-        "#recaptcha",              # reCAPTCHA container
-        "iframe[src*='recaptcha']",# reCAPTCHA iframe
-        "iframe[src*='google.com/recaptcha']",
-        "div.g-recaptcha",
-        "form[action*='/sorry/']",
-    ]
-    for sel in captcha_signals:
+# ───────────────────────── Navigation ─────────────────────────
+def _settle(page: Page, engine_key: str) -> None:
+    """Post-goto convergence without engine selectors (extraction rules were
+    removed with the JSON output): DOM-ready already happened via goto, give the
+    page a human beat + a capped network-idle wait, then run the Google CAPTCHA
+    sniff (URL-based: /sorry/ pages redirect, no DOM rule needed)."""
+    human_delay(1200, 2600)
+    try:
+        page.wait_for_load_state("networkidle", timeout=8000)
+    except Exception:
+        pass
+    human_delay(400, 900)
+    if engine_key in ("google", "g"):
+        u = page.url or ""
+        title = ""
         try:
-            el = page.query_selector(sel)
-            if el:
-                print("[CAPTCHA] Google requires solving a CAPTCHA; cannot continue searching.", file=sys.stderr)
-                print("[CAPTCHA] Suggestion: change network/IP, or use --no-headless to solve the challenge manually and retry.", file=sys.stderr)
-                sys.exit(2)
+            title = (page.title() or "").lower()
         except Exception:
             pass
-
-    # Text-based detection (page body)
-    try:
-        body_text = page.inner_text("body") or ""
-        captcha_phrases = [
-            "unusual traffic from your computer",
-            "systems have detected unusual traffic",
-            "please solve this CAPTCHA",
-            "verify you're a human",
-        ]
-        lower = body_text.lower()
-        for phrase in captcha_phrases:
-            if phrase in lower:
-                print("[CAPTCHA] Google page contains CAPTCHA prompts; cannot continue searching.", file=sys.stderr)
-                print("[CAPTCHA] Suggestion: change network/IP, or use --no-headless to solve the challenge manually and retry.", file=sys.stderr)
-                sys.exit(2)
-    except Exception:
-        pass
+        if "/sorry/" in u or "sorry/index" in u or "unusual traffic" in title:
+            print(t("captcha_hit"), file=sys.stderr)
+            print(t("captcha_hint"), file=sys.stderr)
+            sys.exit(2)
 
 
-# ──────────────── Deep Crawl (reuse page object) ──────────────
-def _html_to_text(html: str) -> str:
-    """Cleaned HTML → plain text: LLM consumers don't need angle brackets, saves ~half the
-    tokens (2026-09-30 field test: deep output opened with a wall of <body><div><ul><li><a>财经... nav noise)."""
-    soup = BeautifulSoup(html, "lxml")
-    for junk in soup(["nav", "header", "footer", "aside", "form", "noscript"]):
-        junk.decompose()
-    text = soup.get_text("\n")
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n{2,}", "\n", text)
-    return text.strip()
-
-
-def _scroll_until_settled(page: Page) -> None:
-    """Scroll down step by step until lazy-loading settles: previously only scrolled half a
-    viewport, so the bottom of long articles never entered the DOM → "truncated" results (fixed
-    2026-09-30). Considered loaded when height is unchanged two rounds in a row; capped at 12 rounds."""
-    last_h = 0
-    for _ in range(12):
-        try:
-            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            human_delay(300, 600)
-            h = page.evaluate("document.body.scrollHeight")
-        except Exception:
-            break
-        if h == last_h:
-            break
-        last_h = h
-    # Back to top; also gives late first-screen JS rendering a moment
-    try:
-        page.evaluate("window.scrollTo(0, 0)")
-    except Exception:
-        pass
-
-
-def _crawl_url_with_page(page: Page, url: str, as_text: bool = True) -> str:
-    """Crawl one URL reusing an existing page object. Plain text by default (as_text); --deep-html keeps legacy compressed HTML."""
-    page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    human_delay(800, 1800)
-    _scroll_until_settled(page)
-    human_delay(400, 800)
-    cleaned = clean_html(page.content())
-    return _html_to_text(cleaned) if as_text else cleaned
-
-
-def _deep_bucket_key(url: str) -> str:
-    """Lane bucketing key: by domain (same domain → same lane → serial rate-limited).
-    But Baidu/Google result links are often redirect wrappers (baidu.com/link?url=…,
-    google.com/goto?url=…); bucketing by wrapper domain piles everything into one lane →
-    fake parallelism, so wrapper URLs are keyed by the full URL to spread across lanes."""
-    try:
-        pr = urllib.parse.urlparse(url)
-        host = (pr.netloc or url).lower()
-    except Exception:
-        return url
-    is_wrapper = (
-        (host.endswith("baidu.com") or host.endswith("so.com") or host.endswith("sogou.com"))
-        and "/link" in pr.path
-    ) or (
-        "google." in host and ("/goto" in pr.path or pr.path.startswith("/url"))
-    )
-    return url if is_wrapper else host
-
-
-def _deep_crawl_parallel(
-    results: List[Dict],
-    headless: bool,
-    proxy_url: Optional[str],
-    engine_key: str,
-    deep_html: bool,
-    workers: int,
-    base_url: str = "",
-) -> None:
-    """--deep-workers N: crawl result URLs concurrently, backfilling snippets (in-place on results).
-
-    Lane model same as batch --workers: Playwright sync API pages cannot be shared across
-    threads, so one lane = one thread + its own playwright/browser/context.
-    Buckets via crc32(_deep_bucket_key) → serial + rate-limited within a lane, parallel across lanes.
-    Deep lanes read the session but never write it back, so there is no state-file contention.
-    """
-    import zlib
-    from concurrent.futures import ThreadPoolExecutor
-
-    tasks = []
-    for i, r in enumerate(results):
-        u = r.get("url")
-        if not u:
-            continue
-        # Relative links (SERP shells like /goto?url=) are absolutized against the SERP URL; fresh about:blank lanes can't resolve them
-        if u.startswith("/") and base_url:
-            u = urllib.parse.urljoin(base_url, u)
-        tasks.append((i, u))
-    if not tasks:
-        return
-    lanes_n = max(1, min(workers, len(tasks)))
-    lanes: List[List] = [[] for _ in range(lanes_n)]
-    for i, u in tasks:
-        key = _deep_bucket_key(u)
-        lanes[zlib.crc32(key.encode("utf-8")) % lanes_n].append((i, u))
-
-    total = len(tasks)
-    lock = threading.Lock()
-    done = [0]
-
-    def run_lane(lane_tasks: List) -> None:
-        if not lane_tasks:
-            return
-        with sync_playwright() as pw:
-            browser, ctx = create_context(pw, headless, proxy_url=proxy_url,
-                                          engine_key=engine_key)
-            try:
-                page = ctx.new_page()
-                for idx, url in lane_tasks:
-                    with lock:
-                        done[0] += 1
-                        n = done[0]
-                    print(f"[DEEP] ({n}/{total}) Crawling {url} ...", file=sys.stderr)
-                    try:
-                        results[idx]["url"] = url  # backfill the absolutized link
-                        results[idx]["snippet"] = _crawl_url_with_page(
-                            page, url, as_text=not deep_html)
-                    except Exception as e:
-                        print(f"[DEEP] crawl failed: {e}", file=sys.stderr)
-                        results[idx]["snippet"] = ""
-            finally:
-                ctx.close()
-                browser.close()
-
-    non_empty = [l for l in lanes if l]
-    with ThreadPoolExecutor(max_workers=len(non_empty)) as ex:
-        futures = [ex.submit(run_lane, l) for l in non_empty]
-        for f in futures:
-            f.result()  # run_lane already guards per-URL failures; this only surfaces lane-level deaths
-
-
-# ───────────────────── Search Function ────────────────────────
 def do_search(
     query: str,
     engine_key: str = "google",
     headless: bool = True,
-    max_results: int = 10,
-    output_format: str = "text",
     auto_close: bool = True,
-    deep: bool = False,
-    deep_html: bool = False,
-    deep_workers: int = 1,
     proxy_url: Optional[str] = None,
-) -> List[Dict]:
-    engine_cfg = ENGINES.get(engine_key.lower())
-    if not engine_cfg:
-        print(f"[ERROR] Unknown engine '{engine_key}'. Use --list-engines to see options.")
+) -> str:
+    """Search = open the engine's SERP and print its cleaned HTML (the whole page is
+    the result now — no per-engine schema). Returns the stdout document."""
+    eng = ENGINES.get(engine_key.lower())
+    if not eng:
+        print(t("err_unknown_engine", engine=engine_key))
         sys.exit(1)
-
-    encoded = urllib.parse.quote_plus(query)
-    url = engine_cfg["search_url"].format(query=encoded)
+    url = eng[1].format(query=urllib.parse.quote_plus(query))
 
     with sync_playwright() as pw:
-        browser, context = create_context(pw, headless, proxy_url=proxy_url, engine_key=engine_key)
+        browser, context, remote = create_context(pw, headless, proxy_url=proxy_url, engine_key=engine_key)
         page = context.new_page()
-
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            human_delay(800, 2000)
-
-            # Google CAPTCHA check (URL may have already changed to /sorry/)
-            if engine_key.lower() in ("google", "g"):
-                check_google_captcha(page)
-
-            # Wait for results
-            wait_sel = engine_cfg.get("wait_for", "body")
-            try:
-                page.wait_for_selector(wait_sel, timeout=15000)
-            except Exception:
-                pass
-
-            # Second check after page settles (in case redirect happened after JS)
-            if engine_key.lower() in ("google", "g"):
-                check_google_captcha(page)
-
-            human_delay(500, 1000)
-            results = extract_results(page, engine_cfg, max_results)
-
-            # Deep search: crawl each result URL and replace snippet with page content
-            if deep:
-                url_count = sum(1 for r in results if r.get("url"))
-                if deep_workers > 1 and url_count > 1:
-                    # Parallel lanes spin up their own browsers; the SERP page stays untouched (useful with --no-auto-close)
-                    _deep_crawl_parallel(results, headless, proxy_url, engine_key,
-                                         deep_html, deep_workers, base_url=page.url)
-                else:
-                    for i, r in enumerate(results):
-                        if not r.get("url"):
-                            continue
-                        print(
-                            f"[DEEP] ({i+1}/{len(results)}) Crawling {r['url']} ...",
-                            file=sys.stderr,
-                        )
-                        try:
-                            r["snippet"] = _crawl_url_with_page(page, r["url"], as_text=not deep_html)
-                        except Exception as e:
-                            print(f"[DEEP] crawl failed: {e}", file=sys.stderr)
-                            r["snippet"] = ""
+            _settle(page, engine_key.lower())
+            out = _fmt(clean_html(page.content()))
 
             if not auto_close:
-                print("[INFO] Keeping browser open, press Enter to close...", file=sys.stderr)
+                print(t("info_keepopen"), file=sys.stderr)
                 input()
-
         finally:
-            _save_storage_state(context)
-            context.close()
-            browser.close()
-
-    return results
+            _close_context(context, browser, remote)
+    return out
 
 
 # ─────────────────────── URL Crawl ────────────────────────────
@@ -1090,7 +714,7 @@ def do_crawl(
     as_text: bool = False,
 ) -> str:
     with sync_playwright() as pw:
-        browser, context = create_context(pw, headless, proxy_url=proxy_url)
+        browser, context, remote = create_context(pw, headless, proxy_url=proxy_url)
         page = context.new_page()
 
         try:
@@ -1103,71 +727,54 @@ def do_crawl(
                 except Exception:
                     pass
 
-            # Scroll to trigger lazy-load (scroll-to-bottom until settled; same fix as deep lanes)
+            # Scroll to trigger lazy-load (bottom-reached when height settles)
             _scroll_until_settled(page)
             human_delay(400, 800)
 
             html = page.content()
 
             if not auto_close:
-                print("[INFO] Keeping browser open, press Enter to close...", file=sys.stderr)
+                print(t("info_keepopen"), file=sys.stderr)
                 input()
 
         finally:
-            _save_storage_state(context)
-            context.close()
-            browser.close()
+            _close_context(context, browser, remote)
 
     cleaned = clean_html(html)
-    return _html_to_text(cleaned) if as_text else cleaned
+    if as_text and not MD_MODE:
+        return _html_to_text(cleaned)
+    return _fmt(cleaned)  # --md wins over --as-text
 
 
-# ──────────────────────── Output ──────────────────────────────
-def print_results(results: List[Dict], engine_name: str, query: str, fmt: str = "text", deep: bool = False) -> None:
-    if fmt == "json":
-        print(json.dumps(results, ensure_ascii=False, indent=2))
-        return
-
-    print(f"\n{'='*60}")
-    print(f"  Engine : {engine_name}")
-    print(f"  Query  : {query}")
-    print(f"  Results: {len(results)}")
-    if deep:
-        print(f"  Mode   : deep (full page content)")
-    print(f"{'='*60}\n")
-
-    for i, r in enumerate(results, 1):
-        print(f"[{i}] {r['title']}")
-        if r["url"]:
-            print(f"    URL: {r['url']}")
-        if r["snippet"]:
-            if deep:
-                # Deep mode: print the full crawled content, no truncation
-                print(r["snippet"])
-            else:
-                snippet = r["snippet"]
-                if len(snippet) > 200:
-                    snippet = snippet[:197] + "..."
-                print(f"    {snippet}")
-        print()
+def _scroll_until_settled(page: Page) -> None:
+    """Scroll down step by step until lazy-loading settles: considered loaded when
+    height is unchanged two rounds in a row; capped at 12 rounds."""
+    last_h = 0
+    for _ in range(12):
+        try:
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            human_delay(300, 600)
+            h = page.evaluate("document.body.scrollHeight")
+        except Exception:
+            break
+        if h == last_h:
+            break
+        last_h = h
+    try:
+        page.evaluate("window.scrollTo(0, 0)")
+    except Exception:
+        pass
 
 
-# ──────────────────────── CLI ─────────────────────────────────
-def _search_one(ctx, engine_key: str, engine_cfg: Dict, query: str, max_res: int) -> List[Dict]:
-    """Run one query on an existing context (shared by batch lanes and the legacy path)."""
+# ─────────────────────── Batch Mode ───────────────────────────
+def _serp_html(ctx: BrowserContext, search_url: str, query: str, engine_key: str) -> str:
+    """One query → cleaned SERP HTML, on an existing context (batch path)."""
     page = ctx.new_page()
     try:
-        enc = urllib.parse.quote_plus(query)
-        page.goto(engine_cfg["search_url"].format(query=enc), wait_until="domcontentloaded", timeout=30000)
-        human_delay(800, 1600)
-        if engine_key in ("google", "g"):
-            check_google_captcha(page)
-        try:
-            page.wait_for_selector(engine_cfg.get("wait_for", "body"), timeout=15000)
-        except Exception:
-            pass
-        human_delay(400, 900)
-        return extract_results(page, engine_cfg, max_res)
+        page.goto(search_url.format(query=urllib.parse.quote_plus(query)),
+                  wait_until="domcontentloaded", timeout=30000)
+        _settle(page, engine_key)
+        return clean_html(page.content())
     finally:
         page.close()
 
@@ -1175,27 +782,22 @@ def _search_one(ctx, engine_key: str, engine_cfg: Dict, query: str, max_res: int
 def do_batch_search(
     items: List[Dict],
     headless: bool = True,
-    auto_close: bool = True,
     proxy_url: Optional[str] = None,
-    workers: int = 1,
 ) -> List[Dict]:
-    """Batch queries via the engine-lane model. A single failure never aborts the batch; output keeps input order.
+    """Batch queries in ONE browser, engines grouped and run sequentially.
 
-    items: [{"query", "engine" (default google), "num_results" (default 10), "tag" echoed back}]
-    workers<=1: engine lanes run **sequentially** (shared default session file, most conservative);
-    workers>1 : one engine = one lane = one thread (own playwright/browser/session file),
-                queries serial within a lane (same-engine pacing unchanged), lanes parallel,
-                concurrency additionally capped by a workers semaphore.
-                Note: Playwright sync API needs a per-thread playwright instance, hence threads not coroutines.
+    Single-backend = single-session licensing: no parallel lanes — that model left
+    with the playwright backend. A single failure never aborts the batch; output
+    keeps input order. items: [{"query", "engine" (default google), "tag" echoed}].
     """
     n = len(items)
     slots: List[Optional[Dict]] = [None] * n
 
-    def mk(idx: int, res: Optional[List[Dict]] = None, err: Optional[str] = None) -> None:
+    def mk(idx: int, html: str = "", err: Optional[str] = None) -> None:
         it = items[idx]
         slots[idx] = {"index": idx, "query": it.get("query"),
                       "engine": (it.get("engine") or "google").lower(),
-                      "results": res or [], "error": err, "tag": it.get("tag")}
+                      "html": _fmt(html), "error": err, "tag": it.get("tag")}
 
     by_engine: Dict[str, List[int]] = {}
     for idx, item in enumerate(items):
@@ -1205,203 +807,138 @@ def do_batch_search(
             continue
         by_engine.setdefault(eng, []).append(idx)
 
-    base_state = _storage_state_path()
-
-    def run_lane(eng: str, idxs: List[int], state_path: Optional[Path]) -> None:
-        engine_cfg = ENGINES[eng]
+    for eng, idxs in by_engine.items():
+        search_url = ENGINES[eng][1]
         try:
             with sync_playwright() as pw:
-                browser, ctx = create_context(pw, headless, proxy_url=proxy_url,
-                                              engine_key=eng, state_path=state_path)
+                browser, ctx, remote = create_context(pw, headless, proxy_url=proxy_url, engine_key=eng)
                 try:
                     for k, idx in enumerate(idxs):
-                        it = items[idx]
                         try:
-                            res = _search_one(ctx, eng, engine_cfg, it["query"],
-                                              int(it.get("num_results") or 10))
-                            mk(idx, res=res)
-                        except (Exception, SystemExit) as e:  # captcha's sys.exit(2) surfaces as SystemExit inside a thread
+                            mk(idx, html=_serp_html(ctx, search_url, items[idx]["query"], eng))
+                        except (Exception, SystemExit) as e:  # captcha's sys.exit surfaces as SystemExit
                             mk(idx, err=f"{type(e).__name__}: {e}")
                         if k < len(idxs) - 1:
                             human_delay(1500, 3000)
                 finally:
-                    try:
-                        _save_storage_state(ctx, state_path)
-                    finally:
-                        ctx.close()
-                        browser.close()
-        except BaseException as e:  # whole lane died (launch failure etc.): mark every unfilled slot as errored
+                    _close_context(ctx, browser, remote)
+        except BaseException as e:  # whole engine died (launch failure etc.)
             for idx in idxs:
                 if slots[idx] is None:
-                    mk(idx, err=f"lane died: {type(e).__name__}: {e}")
-
-    if workers <= 1 or len(by_engine) == 1:
-        for eng, idxs in by_engine.items():
-            run_lane(eng, idxs, None)
-    else:
-        import threading
-        sem = threading.Semaphore(max(1, int(workers)))
-        threads = []
-        for eng, idxs in by_engine.items():
-            sp = base_state.parent / f"{base_state.stem}_{eng}{base_state.suffix}"
-
-            def guard(eng=eng, idxs=idxs, sp=sp):
-                with sem:
-                    run_lane(eng, idxs, sp)
-
-            t = threading.Thread(target=guard, name=f"asx-{eng}", daemon=True)
-            t.start()
-            threads.append(t)
-        for t in threads:
-            t.join()
+                    mk(idx, err=f"engine run died: {type(e).__name__}: {e}")
 
     return [s for s in slots if s is not None]
 
 
-
+# ───────────────────────── CLI ────────────────────────────────
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Stealth browser search via Playwright",
+        description=t("ap_desc"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python search.py -q "python asyncio tutorial"
-  python search.py -q "weather today" -e bing
-  python search.py -q "最新新闻" -e baidu --no-headless
-  python search.py -u https://example.com
-  python search.py --list-engines
-  python search.py -q "news" -e google --json
-        """,
+        epilog=t("ap_epilog"),
     )
 
-    p.add_argument("-q", "--query", help="Search query")
+    p.add_argument("-q", "--query", help=t("h_query"))
     p.add_argument(
-        "-e",
-        "--engine",
-        default="google",
-        metavar="ENGINE",
-        help="Search engine to use (default: google)",
+        "-e", "--engine", default="google", metavar="ENGINE",
+        help=t("h_engine"),
     )
-    p.add_argument("-u", "--url", help="Crawl a specific URL and return clean HTML body")
+    p.add_argument("-u", "--url", help=t("h_url"))
     p.add_argument(
-        "--wait-for",
-        metavar="CSS_SELECTOR",
-        help="Wait for this CSS selector before extracting content (URL crawl)",
+        "--wait-for", metavar="CSS_SELECTOR",
+        help=t("h_wait"),
     )
     p.add_argument(
-        "-n",
-        "--num-results",
-        type=int,
-        default=10,
-        metavar="N",
-        help="Max results to return (default: 10)",
+        "--no-headless", dest="headless", action="store_false", default=True,
+        help=t("h_headed"),
     )
     p.add_argument(
-        "--no-headless",
-        dest="headless",
-        action="store_false",
-        default=True,
-        help="Run browser in headed (visible) mode",
+        "--proxy", metavar="URL", default=None,
+        help=t("h_proxy"),
     )
     p.add_argument(
-        "--json",
-        dest="output_json",
-        action="store_true",
-        help="Output results as JSON",
+        "--md", action="store_true", default=False,
+        help=t("h_md"),
     )
     p.add_argument(
-        "--list-engines",
-        action="store_true",
-        help="List all supported search engines and exit",
+        "--as-text", action="store_true", default=False,
+        help=t("h_astext"),
     )
     p.add_argument(
-        "--proxy",
-        metavar="URL",
-        default=None,
-        help="Proxy URL, e.g. http://127.0.0.1:7890 or socks5://user:pass@host:port",
+        "--no-auto-close", dest="auto_close", action="store_false", default=True,
+        help=t("h_keepopen"),
     )
+    p.add_argument("--list-engines", action="store_true", help=t("h_list"))
+    p.add_argument("--clear-session", action="store_true", help=t("h_clear"))
     p.add_argument(
-        "--deep",
-        action="store_true",
-        default=False,
-        help="Deep search: crawl each result URL and replace snippet with full page **plain text** (LLM-friendly, strips nav/aside/footer)",
+        "--server", choices=["auto", "off", "stop", "status"], default=None, metavar="MODE",
+        help=t("h_server"),
     )
+    p.add_argument("--__serve", action="store_true", help=argparse.SUPPRESS)  # internal server mode
     p.add_argument(
-        "--deep-html",
-        action="store_true",
-        default=False,
-        help="With --deep: keep the old cleaned-compressed HTML output instead of plain text",
-    )
-    p.add_argument(
-        "--deep-workers",
-        type=int,
-        default=1,
-        metavar="N",
-        help="Deep-crawl concurrency for --deep: bucket result URLs by target domain into N lanes "
-             "(serial + rate-limited within a lane, parallel across; one lane = one thread + own browser). "
-             "1=serial, reusing the SERP page (default); 3-6 recommended",
-    )
-    p.add_argument(
-        "--as-text",
-        action="store_true",
-        default=False,
-        help="URL crawl mode (-u): return plain text (tags/nav stripped, LLM-friendly); cleaned HTML by default",
-    )
-    p.add_argument(
-        "--no-auto-close",
-        dest="auto_close",
-        action="store_false",
-        default=True,
-        help="Keep browser open after results are retrieved (press Enter to close)",
-    )
-    p.add_argument(
-        "--clear-session",
-        action="store_true",
-        help="Delete saved browser session/cookies and exit",
-    )
-    p.add_argument(
-        "--batch-file",
-        metavar="JSON",
-        default=None,
-        help="Batch mode: run a JSON array [{query, engine, num_results, tag}] in one session, "
-             "output JSONL (one result per line, single failures don't abort the batch), avoids per-query cold starts",
-    )
-    p.add_argument(
-        "--workers",
-        type=int,
-        default=1,
-        metavar="N",
-        help="Batch-mode concurrency: one engine = one lane (serial + rate-limited within), workers caps lanes. "
-             "1=engines run sequentially (default); best N ~= number of distinct engines in the batch",
+        "--batch-file", metavar="JSON", default=None,
+        help=t("h_batch"),
     )
     return p
 
 
 def list_engines() -> None:
-    aliases = {"ddg", "g", "b"}
-    print("\nSupported search engines:\n")
-    seen = set()
-    # Group by region
+    print(t("list_header"))
     groups = {
-        "Global": ["google", "bing", "duckduckgo", "yahoo", "yandex", "ecosia", "startpage", "brave", "ask", "dogpile", "searx"],
-        "China":  ["baidu", "sogou", "360", "shenma"],
-        "East Asia": ["naver", "yahoo_jp"],
-        "Privacy": ["metager", "swisscows"],
-        "Russia": ["mail"],
+        t("grp_global"): ["google", "bing", "duckduckgo", "yahoo", "yandex", "ecosia", "startpage", "brave", "ask", "dogpile", "searx"],
+        t("grp_china"): ["baidu", "sogou", "360", "shenma"],
+        t("grp_eastasia"): ["naver", "yahoo_jp"],
+        t("grp_privacy"): ["metager", "swisscows"],
+        t("grp_russia"): ["mail"],
     }
     for region, keys in groups.items():
         print(f"  [{region}]")
         for k in keys:
-            if k in ENGINES and k not in seen:
-                seen.add(k)
-                print(f"    {k:<14} {ENGINES[k]['name']}")
+            if k in ENGINES:
+                name, tmpl = ENGINES[k]
+                print(f"    {k:<12} {name:<22} {tmpl}")
         print()
-    print("  Shortcuts: g=google, b=bing, ddg=duckduckgo\n")
+    print(t("list_shortcuts"))
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+
+    global MD_MODE, SERVER_MODE
+    MD_MODE = args.md
+    if args.server:
+        SERVER_MODE = args.server
+
+    if getattr(args, "__serve", False):  # argparse dest of --__serve is literally "__serve"
+        _serve_main()
+        return
+
+    if args.server == "stop":
+        st = _read_server_state()
+        if st and st.get("pid"):
+            _kill_server(st["pid"])
+            SERVER_STATE.unlink(missing_ok=True)
+            print(t("server_stopped", pid=st["pid"]))
+        else:
+            print(t("server_none"))
+        return
+
+    if args.server == "status":
+        st = _read_server_state()
+        if st and st.get("pid"):
+            alive = False
+            try:
+                alive = st.get("ws") is not None and \
+                    (time.time() - float(st.get("last_seen", 0)) < 10_000_000)
+            except Exception:
+                pass
+            print(t("server_status", pid=st.get("pid"), headless=st.get("headless"),
+                  proxy=st.get("proxy"), up=int(time.time() - st.get("started", time.time())),
+                  cdp=st.get("cdp")))
+        else:
+            print(t("server_none_spawn"))
+        return
 
     if args.list_engines:
         list_engines()
@@ -1411,26 +948,34 @@ def main() -> None:
         sp = _storage_state_path()
         if sp.exists():
             sp.unlink()
-            print("[INFO] Session cleared.")
+            print(t("info_session_cleared"))
         else:
-            print("[INFO] No saved session found.")
+            print(t("info_session_none"))
         return
 
     if args.batch_file:
         items = json.loads(Path(args.batch_file).read_text(encoding="utf-8"))
         if not isinstance(items, list):
-            print("[ERROR] --batch-file requires a JSON array", file=sys.stderr)
+            print(t("err_batch_array"), file=sys.stderr)
             sys.exit(1)
-        out = do_batch_search(items, headless=args.headless, proxy_url=args.proxy, workers=args.workers)
+        out = do_batch_search(items, headless=args.headless, proxy_url=args.proxy)
+        total = len(out)
         for o in out:
-            print(json.dumps(o, ensure_ascii=False))
-        sys.exit(0 if any(o.get("results") for o in out) else 3)
+            tag = f" tag={o['tag']}" if o.get("tag") else ""
+            print(f"<!-- [{o['index']+1}/{total}] engine={o['engine']} query={o['query']}{tag} -->")
+            body = o.get("html") or (f"<!-- ERROR: {o['error']} -->" if o.get("error") else "")
+            print(body)
+            print()
+        sys.exit(0 if any(o.get("html") for o in out) else 3)
 
     if args.url:
-        # URL crawl mode
-        print(f"[INFO] Crawling: {args.url}", file=sys.stderr)
-        html = do_crawl(args.url, headless=args.headless, wait_for=args.wait_for, auto_close=args.auto_close, proxy_url=args.proxy, as_text=args.as_text)
-        print(html)
+        print(t("info_crawling", url=args.url), file=sys.stderr)
+        doc = do_crawl(args.url, headless=args.headless, wait_for=args.wait_for,
+                       auto_close=args.auto_close, proxy_url=args.proxy, as_text=args.as_text)
+        print(doc)
+        if _content_size(doc) < 40:
+            print(t("info_empty_url"), file=sys.stderr)
+            sys.exit(3)
         return
 
     if not args.query:
@@ -1438,39 +983,26 @@ def main() -> None:
         sys.exit(1)
 
     engine_key = args.engine.lower()
-    engine_cfg = ENGINES.get(engine_key)
-    if not engine_cfg:
-        print(f"[ERROR] Unknown engine '{args.engine}'. Use --list-engines to see options.")
+    if engine_key not in ENGINES:
+        print(t("err_unknown_engine", engine=args.engine))
         sys.exit(1)
+    eng_name = ENGINES[engine_key][0]
 
-    # Fool-proof: --deep-workers/--deep-html only do something with --deep; without it the tool
-    # silently degrades to 200-char snippets, easily misread as "output truncated"
-    # (hit by a real user on 2026-09-30). Warn explicitly.
-    if not args.deep and (args.deep_workers != 1 or args.deep_html):
-        print("[WARN] --deep-workers/--deep-html require --deep to take effect; "
-              "without --deep you get results-page snippets, not full page content.", file=sys.stderr)
-
-    print(f"[INFO] Searching '{args.query}' on {engine_cfg['name']} ...", file=sys.stderr)
-
-    results = do_search(
+    print(t("info_searching", query=args.query, engine=eng_name), file=sys.stderr)
+    doc = do_search(
         query=args.query,
         engine_key=engine_key,
         headless=args.headless,
-        max_results=args.num_results,
         auto_close=args.auto_close,
-        deep=args.deep,
-        deep_html=args.deep_html,
-        deep_workers=args.deep_workers,
         proxy_url=args.proxy,
     )
+    print(doc)
 
-    fmt = "json" if args.output_json else "text"
-    print_results(results, engine_cfg["name"], args.query, fmt=fmt, deep=args.deep)
-
-    # Exit-code contract: 0=results, 2=CAPTCHA, 3=query OK but 0 results (engine rate-limit / genuinely empty).
-    # Callers (multi-engine schedulers) can treat "empty" as a soft-fail and rotate engines without parsing output.
-    if not results:
-        print("[INFO] 0 results (soft-fail, exit 3)", file=sys.stderr)
+    # Exit-code contract: 0=content, 1=usage/license, 2=CAPTCHA, 3=page (near) empty
+    # (rate-limit soft-fail or genuinely empty). Detection is the extraction-free
+    # visible-text heuristic in _content_size(); schedulers rotate engines on 3.
+    if _content_size(doc) < 40:
+        print(t("info_empty"), file=sys.stderr)
         sys.exit(3)
 
 
