@@ -1,7 +1,15 @@
-user_data/
-res/
+# Python
 __pycache__/
 *.pyc
 *.pyo
-.venv/
+
+# Virtualenvs
 venv/
+
+# Browser session & persistent-server state (auto-created at runtime)
+user_data/
+
+# All dotfiles/dot-dirs are local tool state by default
+# (.claude/ .pytest_cache/ .venv/ .vscode/ …); keep tracking this file itself
+.*
+!.gitignore
