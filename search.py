@@ -64,6 +64,7 @@ How to install (once):
 Docs: https://github.com/CloakHQ/cloakbrowser
 """,
  "err_cloak_start": "[ERROR] CloakBrowser failed to start: {err}",
+ "info_seat_wait": "[INFO] license seat still busy from a recently closed session; retry {n}/3 in 20s ...",
  "warn_server_err": "[WARN] browser server failed to start ({err}); launching directly this run.",
  "warn_server_timeout": "[WARN] CloakBrowser server did not come up within 60s; launching directly.",
  "warn_off_conflict": "[WARN] a persistent server is still running — with the free license (1 concurrent session) a direct launch may be denied. Use --server stop.",
@@ -134,6 +135,7 @@ Examples:
 文档：https://github.com/CloakHQ/cloakbrowser
 """,
  "err_cloak_start": "[ERROR] CloakBrowser 启动失败：{err}",
+ "info_seat_wait": "[INFO] 上一个会话的授权席位尚未释放；20 秒后重试 {n}/3 …",
  "warn_server_err": "[WARN] 常驻服务启动失败（{err}）；本次改为直接启动。",
  "warn_server_timeout": "[WARN] CloakBrowser 常驻服务 60 秒内未就绪；本次改为直接启动。",
  "warn_off_conflict": "[WARN] 常驻服务仍在运行——免费授权仅允许 1 个并发会话，直接启动可能被拒绝。请先 --server stop。",
@@ -433,6 +435,21 @@ def _kill_server(pid: Optional[int]) -> None:
         pass
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        if os.name == "nt":
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED
+            if h:
+                ctypes.windll.kernel32.CloseHandle(h)
+                return True
+            return False
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
 def _free_port() -> int:
     import socket
     s = socket.socket()
@@ -463,16 +480,35 @@ def _server_browser(pw, headless: bool, proxy_url: Optional[str]):
     if st and st.get("cdp"):
         if (bool(st.get("headless")) == bool(headless)
                 and (st.get("proxy") or None) == (proxy_url or None)):
-            try:
-                browser = pw.chromium.connect_over_cdp(st["cdp"], timeout=3000)
+            # Retry before declaring the server dead: ONE connect hiccup must not
+            # trigger a takeover that kills a perfectly healthy server (its seat
+            # then blocks the respawn for minutes — observed 2026-12-09 live run).
+            browser = None
+            for attempt in range(3):
+                try:
+                    browser = pw.chromium.connect_over_cdp(st["cdp"], timeout=5000)
+                    break
+                except Exception:
+                    if attempt < 2:
+                        time.sleep(1)
+            if browser is not None:
                 st["last_seen"] = time.time()
                 _write_server_state(st)
                 print(t("info_reuse", pid=st.get("pid"),
                         up=int(time.time() - st.get("started", time.time()))), file=sys.stderr)
                 return browser
-            except Exception:
-                pass  # dead/vanished → respawn below
-        _kill_server(st.get("pid"))
+        # Graceful takeover: strip pid/cdp and publish the NEW params — the running
+        # server sees the supersession in its 5s poll and closes the browser itself.
+        # A clean browser.close() frees the license seat IMMEDIATELY; taskkill would
+        # strand it for up to 4 min (free plan), poisoning every later launch.
+        old_pid = st.get("pid")
+        _write_server_state(dict(params))
+        for _ in range(30):
+            if not old_pid or not _pid_alive(int(old_pid)):
+                break
+            time.sleep(0.5)
+        else:
+            _kill_server(old_pid)   # stubborn server → hard kill as last resort
         SERVER_STATE.unlink(missing_ok=True)
     # spawn (O_EXCL lock keeps racing processes to ONE server; loser waits for the winner)
     got_lock = False
@@ -579,19 +615,29 @@ def create_context(
         # the BINARY (--proxy-server, --lang, fingerprint timezone): a source-level
         # patched Chromium needs no JS stealth, and spoofing on top would contradict
         # its own coherent fingerprint.
-        try:
-            opts = cb.build_launch_options(headless=headless, proxy=proxy_url or None,
-                                           locale=locale, timezone=tz)
-            browser = playwright_instance.chromium.launch(**opts)
-        except Exception as e:
-            lic = None
+        opts, browser = {}, None
+        for attempt in range(3):
             try:
-                lic = cb.license_error_from(e, opts)
-            except Exception:
-                pass
-            print(t("err_cloak_start", err=lic or e), file=sys.stderr)
-            print(t("cloak_help"), file=sys.stderr)
-            sys.exit(1)
+                opts = cb.build_launch_options(headless=headless, proxy=proxy_url or None,
+                                               locale=locale, timezone=tz)
+                browser = playwright_instance.chromium.launch(**opts)
+                break
+            except Exception as e:
+                lic = None
+                try:
+                    lic = cb.license_error_from(e, opts)
+                except Exception:
+                    pass
+                msg = str(lic or e)
+                # A just-closed/killed session keeps its license seat for minutes —
+                # wait it out instead of failing the run outright.
+                if "session limit" in msg.lower() and attempt < 2:
+                    print(t("info_seat_wait", n=attempt + 1), file=sys.stderr)
+                    time.sleep(20)
+                    continue
+                print(t("err_cloak_start", err=msg), file=sys.stderr)
+                print(t("cloak_help"), file=sys.stderr)
+                sys.exit(1)
         cb.guard_browser(browser, opts)  # session-cap denial → clear error, not bare "Target closed"
 
     # On a server-owned browser locale/timezone ride the CONTEXT (binary flags were
