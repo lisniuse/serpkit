@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-基于 [CloakBrowser](https://github.com/CloakHQ/cloakbrowser)（**C++ 源码层打补丁**的隐身 Chromium）的搜索 / 抓取 **CLI**。代码覆盖 18+ 个搜索引擎（当前稳定可用约 6 个，见[实测可用性矩阵](#实测可用性矩阵重要)）；一次搜索就是打开引擎结果页，输出**清洗后的纯 HTML**。自 2026-12-09 改版起**不再有 JSON schema、引擎提取选择器和深度搜索**（见[输出契约](#输出契约)），任意 URL 还可直接抽取为 HTML 或 **Markdown**。CLI 文案双语（English / 简体中文），自动跟随系统语言，可用 `SERPKIT_LANG` 强制指定。**本仓库只做 CLI，不做任何平台（Claude Code skill / MCP / IDE）的集成**——集成方式由使用者自定。
+基于 [CloakBrowser](https://github.com/CloakHQ/cloakbrowser)（**C++ 源码层打补丁**的隐身 Chromium）的搜索 / 抓取 **CLI**。代码覆盖 20 个搜索引擎（2026-12-09 实测 18 个可用，见[实测可用性矩阵](#实测可用性矩阵重要)）；一次搜索就是打开引擎结果页，输出**清洗后的纯 HTML**。自 2026-12-09 改版起**不再有 JSON schema、引擎提取选择器和深度搜索**（见[输出契约](#输出契约)），任意 URL 还可直接抽取为 HTML 或 **Markdown**。CLI 文案双语（English / 简体中文），自动跟随系统语言，可用 `SERPKIT_LANG` 强制指定。**本仓库只做 CLI，不做任何平台（Claude Code skill / MCP / IDE）的集成**——集成方式由使用者自定。
 
 ---
 
@@ -186,15 +186,15 @@ python search.py --batch-file queries.json --proxy http://127.0.0.1:7890
 
 ### 实测可用性矩阵（重要）
 
-代码"支持"≠当前网络环境下"能返回结果"。下表为 **2026-09-30 批量实测**（中国大陆 + 本地 7890 代理）——当时的"空"多为*提取选择器腐烂*，而选择器现已删除，整页输出模式下多数引擎大概率重新可用。**选型前请逐个重测**：
+代码"支持"≠当前网络环境下"能返回结果"。最新批量实测：**2026-12-09，CloakBrowser 后端，中国大陆 + 本地 7890 代理，`pytest -m live`**（可见文本 ≥ 200 字符 = 可用），**20 个引擎中 18 个通过**——多个曾被判"死亡"的引擎已复活，因为整页输出不再依赖提取选择器。反爬策略会漂移，重大选型前请重跑 live 套件：
 
-| 引擎 | 免代理(中文站) | 走代理(国际站) | 备注 |
-|------|:---:|:---:|------|
-| `baidu` | ✅ | — | 连打 20+ 条会限流返回近空页(软失败 exit 3)，需轮换引擎 |
-| `sogou` | ✅ | — | 中文稳定，微信内容独有优势 |
-| `360` | ✅ | — | 中文可用 |
-| `brave` / `google` / `bing` | — | ✅ | 可用（google 注意 /sorry/，exit 2） |
-| `duckduckgo` / `shenma` / `startpage` / `ecosia` | 待重测 | 待重测 | 旧选择器体制下曾被拦死/腐烂 |
+| 引擎 | 结果 | 备注 |
+|------|:---:|------|
+| `baidu` `sogou` `360` `shenma` | ✅ | 中文引擎直连；短时间连打会触发限流（近空页 exit 3），需轮换 |
+| `google` `bing` `brave` `yahoo` `yandex` `mail` `naver` `yahoo_jp` | ✅ | 走代理 |
+| `duckduckgo` `startpage` `swisscows` `metager` `searx` `dogpile` | ✅ | 已复活：旧结论的失败源于选择器腐烂，并非封锁 |
+| `ask` | ⚠️ | SERP 近乎空页（149 字符），处于软失败边缘 |
+| `ecosia` | ❌ | 0 字符，当前网络被完全拦截 |
 
 ---
 

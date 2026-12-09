@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Stealth search / crawl **CLI** running on [CloakBrowser](https://github.com/CloakHQ/cloakbrowser) — a Chromium patched **at the C++ source level** for bot detection. The code covers 18+ search engines (currently ~6 reliably usable — see [field-tested availability matrix](#field-tested-availability-matrix-important)); a search simply opens the engine's SERP and prints it as **clean pure HTML**. There is no JSON schema, no per-engine extraction selectors and no deep-crawl mode anymore (2026-12-09 redesign, see [Output Contract](#output-contract)). Any URL can also be extracted as HTML or **Markdown**. CLI messages are bilingual (English / 简体中文), auto-detected from the system locale or forced via `SERPKIT_LANG`. **This repo is CLI-only — no platform integrations (Claude Code skill / MCP / IDE) ship here.** Integration is left to the user.
+Stealth search / crawl **CLI** running on [CloakBrowser](https://github.com/CloakHQ/cloakbrowser) — a Chromium patched **at the C++ source level** for bot detection. The code covers 20 search engines (18 verified usable in the 2026-12-09 field test — see [field-tested availability matrix](#field-tested-availability-matrix-important)); a search simply opens the engine's SERP and prints it as **clean pure HTML**. There is no JSON schema, no per-engine extraction selectors and no deep-crawl mode anymore (2026-12-09 redesign, see [Output Contract](#output-contract)). Any URL can also be extracted as HTML or **Markdown**. CLI messages are bilingual (English / 简体中文), auto-detected from the system locale or forced via `SERPKIT_LANG`. **This repo is CLI-only — no platform integrations (Claude Code skill / MCP / IDE) ship here.** Integration is left to the user.
 
 ---
 
@@ -185,15 +185,15 @@ Run `python search.py --list-engines` for the full list with URL templates.
 
 ### Field-tested availability matrix (important)
 
-"Supported in code" ≠ "returns results in your network environment". The table below is the **2026-09-30 batch field test** (mainland China, local :7890 proxy) — back then "empty" mostly meant *broken extraction selectors*, which no longer exist; with whole-page output most of those engines likely render again. **Re-ping each engine before relying on it:**
+"Supported in code" ≠ "returns results in your network environment". Latest batch test: **2026-12-09, CloakBrowser backend, mainland China + local :7890 proxy, `pytest -m live`** (visible-text ≥ 200 chars = OK). **18/20 engines pass** — several formerly "dead" ones work again, because whole-page output no longer depends on extraction selectors. Anti-bot policies drift; re-run the live suite before relying on this.
 
-| Engine | Direct (CN engines) | Via proxy (intl engines) | Notes |
-|--------|:---:|:---:|-------|
-| `baidu` | ✅ | — | 20+ back-to-back queries trigger rate limiting (near-empty page → exit 3); rotate engines |
-| `sogou` | ✅ | — | Stable in Chinese; unique WeChat content |
-| `360` | ✅ | — | Working in Chinese |
-| `brave` / `google` / `bing` | — | ✅ | Working (google: watch for /sorry/, exit 2) |
-| `duckduckgo` / `shenma` / `startpage` / `ecosia` | retest | retest | Formerly blocked/rotted under the old selector regime |
+| Engine | Result | Notes |
+|--------|:---:|-------|
+| `baidu` `sogou` `360` `shenma` | ✅ | Chinese engines, direct; heavy consecutive queries trigger rate limiting (exit 3) — rotate |
+| `google` `bing` `brave` `yahoo` `yandex` `mail` `naver` `yahoo_jp` | ✅ | Via proxy |
+| `duckduckgo` `startpage` `swisscows` `metager` `searx` `dogpile` | ✅ | Revived: their old failure was selector rot, not blocking |
+| `ask` | ⚠️ | SERP renders nearly empty (149 chars) — soft-fail territory |
+| `ecosia` | ❌ | 0 chars — outright blocked from this network |
 
 ---
 
